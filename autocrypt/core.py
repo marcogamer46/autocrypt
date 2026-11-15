@@ -8,9 +8,7 @@ import hashlib
 import heapq
 import importlib
 import math
-import os
 import re
-import sys
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Iterable
@@ -161,6 +159,7 @@ class Context:
     key: str = ""           # Phase 4: optional user-supplied cipher key
     node_budget: int | None = None  # Phase 6: deterministic node/iteration cap (smart mode)
     learned_prior: dict = field(default_factory=dict)  # Phase 6: frozen-snapshot priors
+    preamble: tuple = ()  # Phase 7: Smartblob Identifier unwrap chain prefix for the root node
 
     def expired(self) -> bool:
         return time.monotonic() >= self.deadline
@@ -265,7 +264,7 @@ def _free_fixpoint(data: bytes):
         if dec is None:
             # separator-tolerant hex: whitespace / , : ; / 0x-prefixed tokens
             toks = []
-            for t in re.split(r"[\s,:;]+", s):
+            for t in re.split(r"[\s,:;-]+", s):
                 t = t.strip().lower()
                 if t.startswith("0x"):
                     t = t[2:]
@@ -380,6 +379,13 @@ def fingerprint(data: bytes) -> dict:
                        if re.fullmatch(r"(?:0x)?[0-9a-fA-F]{1,2}", t)]
             if len(_sep) >= 8 and len(hex_tok) >= 0.7 * len(_sep):
                 classes.append("hex")
+            # hyphen-separated hex byte strings (e.g. a MAC address style
+            # "45-d4-21-61-b0-94" or "0x45-0xd4"). Without this the dashes
+            # make the blob look like a base85 payload and it is never handed
+            # to the hex decoders.
+            elif (re.fullmatch(r"(?:0x)?(?:[0-9a-fA-F]{2}-)+[0-9a-fA-F]{2}", text)
+                    and len(text.split("-")) >= 4):
+                classes.append("hex")
         # Base64 detection must tolerate a leading "<name> = " label prefix
         # (e.g. "ct = <base64>"), which otherwise fails the alphabet and mod-4
         # checks so the payload is never handed to the decoder. Compute a
@@ -420,7 +426,14 @@ def fingerprint(data: bytes) -> dict:
             classes.append("octal")
         if re.fullmatch(r"\d{1,3}(?:[\s,;]+|$)+", text) and len(re.findall(r"\d+", text)) > 1:
             classes.append("decimal")
-        if re.fullmatch(r"[.\-/\s]+", text) and ("." in text or "-" in text):
+        # Morse: classify by coverage fraction of the core dot/dash/slash/space
+        # alphabet rather than a strict whole-buffer match, so flag-shell
+        # punctuation ({} _ [] () and the like) embedded in the morse stream
+        # does not suppress detection. A high fraction of non-space chars must
+        # be dot/dash/slash before we call it morse.
+        _ms_nonspace = sum(1 for c in text if not c.isspace())
+        if (_ms_nonspace >= 2 and ("." in text or "-" in text)
+                and sum(1 for c in text if c in ".-/") / _ms_nonspace >= 0.85):
             classes.append("morse")
         if re.search(r"%[0-9a-fA-F]{2}", text):
             classes.append("url")
@@ -626,7 +639,7 @@ def _consistent_flag_recovery(method_base, params, data_text, candidate):
         if base in ("beaufort", "porta"):
             key = params.get("key", "")
             try:
-                from autocrypt.solvers_pack7 import _beaufort_decrypt, _porta_decrypt
+                from autocrypt.solvers_pack7 import _porta_decrypt
                 # For Porta which is self-inverse; Beaufort forward:
                 # c = (k - p) % 26.
                 if base == "porta":
@@ -650,7 +663,7 @@ def search(data: bytes, ctx: Context, top: int = 5, max_depth: int = 6) -> Searc
 
     heap: list[tuple[float, int, bytes, tuple[str, ...], float, int]] = []
     serial = 0
-    heapq.heappush(heap, (-1.0, serial, data, (), 1.0, 0))
+    heapq.heappush(heap, (-1.0, serial, data, ctx.preamble, 1.0, 0))
     visited = {hashlib.sha256(data).digest()}
     results: dict[bytes, dict] = {}
     ctx.failures.clear()
@@ -757,6 +770,30 @@ def search(data: bytes, ctx: Context, top: int = 5, max_depth: int = 6) -> Searc
             }
         input_flag = bool(ctx.flag_regex.search(blob.decode("latin-1")))
         input_plaus = flag_plausibility(blob.decode("latin-1")) if input_flag else 0.0
+        # A flag-shaped node that the search REACHED by decoding (an unwrap
+        # reveal) is the genuine plaintext candidate for this blob. Record it
+        # as-is so the exact, un-transformed reveal is always present and can
+        # outrank any later scramble of it (e.g. a "cracked Caesar" restyle of
+        # an already-correct flag). Only for decoded descendants (depth>0);
+        # the root itself is already recorded above.
+        if depth > 0 and input_flag and not ctx.exact_found:
+            _b_txt = blob.decode("latin-1")
+            _b_plaus = flag_plausibility(_b_txt)
+            _b_printable = sum(c.isprintable() or c in "\r\n\t" for c in _b_txt) \
+                / max(1, len(_b_txt))
+            if _b_printable >= 0.9:
+                _asis = {
+                    "chain": " -> ".join(chain) if chain else "as-is",
+                    "plaintext": _b_txt,
+                    "confidence": round(max(.96, .62 + .35 * _b_plaus), 4),
+                    "is_flag": True,
+                    "_reason": (f"Flag-shaped node reached by decoding (unwrap reveal); "
+                                f"body plausibility {_b_plaus:.2f}."),
+                    "_raw": blob,
+                }
+                _old = results.get(blob)
+                if _old is None or _asis["confidence"] > _old["confidence"]:
+                    results[blob] = _asis
         encoding_classes = {
             "hex", "base64", "base64url", "base32", "binary", "octal",
             "decimal", "morse", "url", "quoted-printable", "pem",
@@ -875,7 +912,6 @@ def search(data: bytes, ctx: Context, top: int = 5, max_depth: int = 6) -> Searc
                     for _, it in jobs]
             futures = [ctx.pool.submit(_solver_worker, ar) for ar in args]
             precomp = {it.name: fu for (_, it), fu in zip(jobs, futures)}
-        previous_method = chain[-1].split("(", 1)[0].lower() if chain else ""
         for prior, item in jobs:
             if ctx.expired():
                 break
@@ -1029,6 +1065,44 @@ def search(data: bytes, ctx: Context, top: int = 5, max_depth: int = 6) -> Searc
                     recovered = method.lower().startswith((
                         "rsa ", "cracked ", "jwt hs256", "known-plaintext", "diffie-hellman",
                     ))
+                    # A statistical classical crack (e.g. "cracked Caesar") applied
+                    # to an input that is ALREADY a flag only restyles it into
+                    # another flag-shaped string -- it recovers nothing unless the
+                    # resulting body genuinely improves over the input (a real
+                    # decryption of a Caesar-encrypted flag improves the body).
+                    # When there is no such gain -- or the crack stacks on top of
+                    # an earlier classical transform (a noise cascade like
+                    # reverse-each-word -> cracked Caesar) -- downgrade it so it
+                    # cannot confirm / early-return over the genuine reveal.
+                    # Deterministic attacks (RSA/JWT/DH/crib) are untouched, and a
+                    # crack whose output is real English or a known-prefix flag is
+                    # always kept (it is a genuine recovery).
+                    if recovered and statistical and input_flag \
+                            and method.lower().startswith("cracked "):
+                        _m0 = ctx.flag_regex.search(text)
+                        _known_out = bool(_m0 and _m0.group(0).lower().startswith(_KNOWN_PREFIXES))
+                        if not (clear_english(text) or _known_out):
+                            # The reference for "did this crack improve the flag?"
+                            # is the recorded un-transformed reveal (shortest
+                            # strict chain-prefix flag ancestor), not the
+                            # immediate parent: intermediate transforms can wipe
+                            # out the body's dictionary score and fake an
+                            # "improvement" over the parent.
+                            _cand_chain = " -> ".join(chain + (method,))
+                            _anc_ref = None
+                            for _r in results.values():
+                                if _r.get("is_flag") and isinstance(_r.get("chain"), str) \
+                                        and _r["chain"] and _cand_chain.startswith(_r["chain"] + " -> "):
+                                    if _anc_ref is None or len(_r["chain"]) < len(_anc_ref["chain"]):
+                                        _anc_ref = _r
+                            _ref_txt = (_anc_ref["plaintext"] if _anc_ref is not None
+                                        else blob.decode("latin-1"))
+                            _imp_body = (
+                                flag_plausibility(text) > flag_plausibility(_ref_txt) + 0.05
+                                or leet_body_dict_fraction(text)
+                                > leet_body_dict_fraction(_ref_txt))
+                            if not _imp_body:
+                                recovered = False
                     flag_match = ctx.flag_regex.search(text)
                     # A printable, flag-shaped recovery is confirmed evidence on
                     # its own, even when the body is underscore/leet-heavy and
@@ -1142,7 +1216,15 @@ def search(data: bytes, ctx: Context, top: int = 5, max_depth: int = 6) -> Searc
                                        for s in chain))
                             _classical_on_flag = bool(
                                 input_flag and not _has_decoder_step and not recovered)
-                            _improved_body = flag_plausibility(text) > input_plaus + 0.05
+                            # "Improved body" means the candidate's flag body
+                            # reads more like real words than the input's.
+                            # Quadgram plausibility alone saturates on junk, so
+                            # also accept a leet-body dictionary gain (the
+                            # codebase's documented reliable evidence).
+                            _improved_body = (
+                                flag_plausibility(text) > input_plaus + 0.05
+                                or leet_body_dict_fraction(text) > leet_body_dict_fraction(
+                                    blob.decode("latin-1")))
                             if ((match_text.lower().startswith(_KNOWN_PREFIXES) or recovered)
                                     and not _echo
                                     and (is_flagish(text) or _flagout_ok)
@@ -1444,7 +1526,17 @@ def search(data: bytes, ctx: Context, top: int = 5, max_depth: int = 6) -> Searc
                     # output) must not abort the search and discard the real
                     # recovery.
                     if is_flag and top > 0 and record["confidence"] >= 0.95 and _verified_exact:
-                        return SearchResult([record], "FOUND", ctx.failures)
+                        # Never let a transform-derivative early-return and discard
+                        # the un-transformed reveal that is already recorded: the
+                        # reveal (shorter chain) is the true answer, and the
+                        # derivative only restyles it. Skip the fast-path and let
+                        # the final ranking pick the cleaner ancestor.
+                        _has_ancestor = any(
+                            r.get("is_flag") and isinstance(r.get("chain"), str)
+                            and r["chain"] and record["chain"].startswith(r["chain"] + " -> ")
+                            for r in results.values())
+                        if not _has_ancestor:
+                            return SearchResult([record], "FOUND", ctx.failures)
                     if _verified_exact and not ctx.exact_found:
                         ctx.exact_found = True
                         ctx.exact_time = time.monotonic()
@@ -1475,7 +1567,13 @@ def search(data: bytes, ctx: Context, top: int = 5, max_depth: int = 6) -> Searc
                         1 for s in full_chain
                         if s.split("(", 1)[0].lower() not in decoder_names
                     )
-                    should_expand = decoder or has_encoding or child_classical <= 2
+                    # Phase 6: in smart mode the deterministic node/iteration
+                    # budget bounds the cost, so deeper classical chains may
+                    # expand (this is what lets depth-3+ cipher chains surface).
+                    # The default keeps the conservative 2-step cap to bound the
+                    # generic wall-clock search.
+                    _cl_cap = 6 if _budget is not None else 2
+                    should_expand = decoder or has_encoding or child_classical <= _cl_cap
                     if (not recovered and depth < max_depth and out and len(out) <= 10_000_000
                             and should_expand and not ctx.exact_found):
                         digest = hashlib.sha256(out).digest()

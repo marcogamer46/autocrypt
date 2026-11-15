@@ -50,7 +50,6 @@ _FLAG_PREFIXES = ["flag", "ctf", "picoCTF", "htb", "academy", "dice", "uiuctf"]
 def _flag(rng: random.Random) -> str:
     pre = rng.choice(_FLAG_PREFIXES)
     body = "_".join(rng.choice(_ENGLISH_SENTENCES).split()[: rng.randint(2, 5)])
-    body = body.replace(" ", "_")
     return f"{pre}{{{body}}}"
 
 
@@ -186,6 +185,8 @@ def gen_split(rng, n):
             "id": i, "depth": depth, "steps": steps,
             "plaintext_type": plain_type, "plaintext": plain,
             "ciphertext_b64": base64.b64encode(ct.encode("utf-8")).decode("ascii"),
+            "chain": " -> ".join(s["op"] for s in steps),
+            "confidence": 1.0,
         })
     return records
 
@@ -205,11 +206,19 @@ def _normalize(s):
     return _re.sub(r"[^A-Za-z0-9]", "", s).lower()
 
 
-def solve_one(ct: bytes, top=8, jobs=2):
+def solve_one(ct: bytes, top=8, jobs=2, smart=False):
     from autocrypt.cli import solve_data
     try:
-        _fp, res, _ctx = solve_data(ct, top=top, jobs=jobs, timeout=25.0,
-                                     max_depth=8, failure_log_path=None)
+        kwargs = dict(top=top, jobs=jobs, timeout=25.0, max_depth=8,
+                      failure_log_path=None)
+        if smart:
+            # Exercise the Phase 6 smart mode: node/iteration budget + learned
+            # priors from the TRAIN snapshot. Evaluating on HOLDOUT with TRAIN-
+            # learned priors is the generalization test (no leakage: seeds are
+            # disjoint, and nothing writes during a run).
+            kwargs["node_budget"] = 1500
+            kwargs["solved_chains"] = TRAIN_FILE
+        _fp, res, _ctx = solve_data(ct, **kwargs)
         texts = [str(r.get("plaintext") or "") for r in res]
         flags = [str(r.get("plaintext") or "") for r in res if r.get("is_flag")]
         return texts, flags
@@ -217,7 +226,7 @@ def solve_one(ct: bytes, top=8, jobs=2):
         return [], []
 
 
-def report(path, n, verbose=False):
+def report(path, n, verbose=False, smart=False):
     recs = []
     with open(path, "r", encoding="utf-8") as f:
         for i, line in enumerate(f):
@@ -236,7 +245,7 @@ def report(path, n, verbose=False):
     for r in recs:
         ct = base64.b64decode(r["ciphertext_b64"])
         target = _normalize(r["plaintext"])
-        texts, flags = solve_one(ct)
+        texts, flags = solve_one(ct, smart=smart)
         hit = target in {_normalize(t) for t in texts} or target in {_normalize(f) for f in flags}
         total += 1
         solved += int(hit)
@@ -277,6 +286,8 @@ def main():
     ap.add_argument("--n", type=int, default=500, help="records per split (gen) or cap (report)")
     ap.add_argument("--split", choices=["train", "holdout"], default="train")
     ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--smart", action="store_true",
+                    help="run the Phase 6 smart mode (node budget + TRAIN-learned priors)")
     ap.add_argument("--seed-train", type=int, default=SEED_TRAIN)
     ap.add_argument("--seed-holdout", type=int, default=SEED_HOLDOUT)
     args = ap.parse_args()
@@ -287,7 +298,7 @@ def main():
         write_split(HOLDOUT_FILE, hold, args.seed_holdout)
     else:
         path = TRAIN_FILE if args.split == "train" else HOLDOUT_FILE
-        report(path, args.n, verbose=args.verbose)
+        report(path, args.n, verbose=args.verbose, smart=args.smart)
 
 
 if __name__ == "__main__":

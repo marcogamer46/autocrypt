@@ -4,6 +4,47 @@ All notable changes to AutoCrypt are recorded here. Format: version → notable
 changes. See `PROGRESS.md` for detailed work logs and `LOGS.md` for the
 chronological session record.
 
+## 0.11.13 (unreleased) — cleanup: dead imports removed; test robustness
+
+- Removed unreferenced imports across solvers/core/cli/watcher/stego/czroots
+  (verified via AST + reference-count grep; solver registration side-effects kept).
+- Tests: rank-only assertions (no wall-clock thresholds) in the RSA/family/E4
+  suites; `online_train`-dependent tests now skip cleanly when the gitignored
+  training data is absent (fresh-clone safe); Phase 7 regression guards added
+  (non-invasive identifier parity, base32/base64 ordering, group-key sentinel).
+
+## 0.11.12 (unreleased) — Phase 7: Smartblob Identifier (switch, signature, unwrap, grouping)
+
+- **Smartblob Identifier switch** (default ON, persists): a first-class setting that
+  runs a blob-identity pre-step before solver routing. Added to the interactive
+  settings menu (`autocrypt.ui`), the CLI (`--smartblob` / `--no-smartblob`), and
+  an env override (`AUTOCRYPT_SMARTBLOB=0/1`). Read in exactly one place, the
+  pipeline entry point (`autocrypt.cli.solve_data`). Every run prints which mode it
+  used and where the value came from (CLI flag / env / saved setting / default).
+- **ON behavior**: `autocrypt/blobidentifier.py` produces a canonical per-blob
+  signature (shape + digest), recursively unwraps outer encoding layers (strict
+  whole-buffer decodes only — binary/hex/base32/base64/hyphen-hex), and computes a
+  group key. It runs as a *diagnostic* pre-step: the identity is surfaced in
+  `--json search_stats` and the standalone `--identify` command, but the search
+  payload is never altered — ON yields bit-identical solve results to OFF (it
+  adds identity metadata, never changes how a blob is solved). Labeled/mixed
+  challenge content is never unwrapped.
+- **OFF behavior**: pipeline is bit-identical to pre-Phase-7 — the module is never
+  invoked and no stats keys are added. The hyphen-hex detection fix (a bug fix)
+  remains always-on.
+- **Standalone `autocrypt --identify`**: debugging command that prints identity /
+  signature / unwrap chain / grouping for one or more blobs, independent of the
+  switch; identical-construction blobs cluster under one group key. Unreadable /
+  missing files are warned on stderr and the exit code is non-zero when nothing is
+  identified. `--identify` is rejected when combined with `--json`.
+- **Persistence**: saved value written to `~/.autocrypt/autocrypt_settings.json`
+  (only the `smartblob_identifier` key; never touches `github_push_token`). The
+  UI honors env-overridesaved precedence (it falls back to the in-memory toggle
+  only when no saved value exists).
+- New test suite `tests/test_blobidentifier.py` covering precedence, persistence,
+  unwrap, signatures, OFF parity, ON behavior, env override, CLI flags, grouping,
+  and the UI toggle.
+
 ## 0.11.11 (unreleased) — Phase 6: smart node-budget search, structural pruning, learning, benchmark
 
 - **Deterministic node/iteration budget (`--node-budget` / `--smart`)**:

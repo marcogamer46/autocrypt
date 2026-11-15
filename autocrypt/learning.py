@@ -36,16 +36,29 @@ def load_snapshot(path: str) -> tuple:
                 except ValueError:
                     continue
                 chain = obj.get("chain", "")
-                if not isinstance(chain, str):
-                    continue
-                steps = [s.split("(", 1)[0].lower().strip()
-                         for s in chain.split(" -> ") if s]
+                steps = []
+                if isinstance(chain, str) and chain:
+                    steps = [s.split("(", 1)[0].lower().strip()
+                             for s in chain.split(" -> ") if s]
+                elif isinstance(obj.get("steps"), list):
+                    # Accept the generated snapshot format (a "steps" list of
+                    # {"op": ..., "params": ...} dicts) as well as the "chain"
+                    # string form, so both spellings populate priors.
+                    for st in obj["steps"]:
+                        op = st.get("op") if isinstance(st, dict) else st
+                        if not isinstance(op, str):
+                            continue
+                        op = op.split("(", 1)[0].lower().strip()
+                        if op:
+                            steps.append(op)
                 if not steps:
                     continue
+                # Solved-chain records carry no explicit confidence in the
+                # generated format; treat them as confidently solved.
                 try:
-                    conf = float(obj.get("confidence", 0.0))
+                    conf = float(obj.get("confidence", 1.0))
                 except (TypeError, ValueError):
-                    conf = 0.0
+                    conf = 1.0
                 recs.append((steps[0], max(len(steps) - 1, 0), conf))
     except OSError:
         return ()

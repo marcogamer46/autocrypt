@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import collections
 import math
+import os
 import re
 import string as _string
 import sys
@@ -295,6 +296,59 @@ def _leet_word_variants(tok: str) -> list[str]:
     return [c for c in cands if len(c) >= 3]
 
 
+# Large general wordlist (shared with solvers for bodies whose words fall
+# outside the small _COMMON set, e.g. 'sphinx_of' -> 'sphinx' + 'of').
+_WORDLIST_CACHE = None
+
+
+def _large_wordlist():
+    global _WORDLIST_CACHE
+    if _WORDLIST_CACHE is None:
+        _pkg = os.path.dirname(os.path.abspath(__file__))
+        _cands = [
+            os.path.join(_pkg, "english_words.txt"),
+            os.path.join(os.path.dirname(_pkg), "english_words.txt"),
+            os.path.join(os.getcwd(), "english_words.txt"),
+        ]
+        _path = next((_c for _c in _cands if os.path.isfile(_c)), None)
+        try:
+            if _path is None:
+                from importlib.resources import files as _res_files
+                _path = _res_files("autocrypt").joinpath("english_words.txt")
+            with open(_path, encoding="utf-8", errors="ignore") as _fh:
+                _WORDLIST_CACHE = {_ln.strip() for _ln in _fh if _ln.strip()}
+        except (OSError, TypeError):
+            _WORDLIST_CACHE = frozenset()
+    return _WORDLIST_CACHE
+
+
+def _token_is_dict(tok: str) -> bool:
+    """True when a flag-body token is a real dictionary word of length >= 3,
+    either directly or via a leet-normalized spelling (digits mapped to
+    letters). Short tokens (< 3 chars) are never counted: they appear by
+    accident in junk bodies too often (e.g. 'to_of_ugfot'), and a genuine
+    body almost always contains at least one longer word (e.g. 'sphinx_of'
+    still scores 0.5 on 'sphinx' alone via the large wordlist).
+
+    Deliberately scoped: the large wordlist is consulted for the RAW token and
+    its trailing-'s' base only -- NOT for leet-normalized spellings. Leet
+    variants stay matched against the small _COMMON set. Otherwise nearly every
+    CTF leet token (c0de/fl4g/s3cr3t/...) maps to a dictionary word, so junk
+    leet bodies score as high as genuine ones and destroy the differential that
+    lets genuine decodes rank first.
+    """
+    if len(tok) < 3:
+        return False
+    vocab = _large_wordlist()
+    base = tok.rstrip("s") if len(tok) > 3 else tok
+    if tok in _COMMON or base in _COMMON:
+        return True
+    if vocab and (tok in vocab or base in vocab):
+        return True
+    # leet variants: historical behavior, small common set only
+    return any(v in _COMMON for v in _leet_word_variants(tok))
+
+
 def leet_body_dict_fraction(text: str) -> float:
     """Fraction of underscore-separated tokens inside the first flag-shaped
     {body} that decode (leet-aware) to real dictionary words. This is the
@@ -305,13 +359,13 @@ def leet_body_dict_fraction(text: str) -> float:
     if not m:
         return 0.0
     body = m.group(0)[m.group(0).index("{") + 1:-1]
-    toks = body.lower().split("_")
+    toks = re.split(r"[\s_\-]+", body.lower())
     hits = total = 0
     for t in toks:
         if not any(ch.isalpha() for ch in t):
             continue
         total += 1
-        if any(v in _COMMON for v in _leet_word_variants(t)):
+        if _token_is_dict(t):
             hits += 1
     return (hits / total) if total else 0.0
 
@@ -429,13 +483,13 @@ def _is_valid_pkcs7(data: bytes) -> bool:
     if not data:
         return False
     pad = data[-1]
-    if pad < 1 or pad > 16:
+    if pad < 1 or pad > 16 or len(data) < pad:
         return False
-    if len(data) < pad:
+    if data[-pad:] != bytes([pad]) * pad:
         return False
-    if pad not in (8, 16) and len(data) % pad not in (0,):
-        return False
-    return data[-pad:] == bytes([pad]) * pad
+    # PKCS#7 requires the padded length to be a multiple of the block size
+    # (8 or 16), and the pad value must fit that block.
+    return any(len(data) % B == 0 and pad <= B for B in (8, 16))
 
 
 def token_score(data: bytes | str) -> tuple[float, str]:
@@ -701,7 +755,11 @@ def score(text: bytes | str, *, flag_regex=None,
         try:
             pattern = rx if hasattr(rx, "search") else re.compile(rx, re.DOTALL)
             if pattern.search(text):
-                plaus = max(flag_plausibility(text), leet_body_dict_fraction(text))
+                # flag_plausibility is quadgram-only and saturates near 1.0 on
+                # random leet/letter-frequency junk; the dictionary fraction is
+                # the discriminating evidence (0 for junk, ~1 for real bodies).
+                # Use it alone so a garbage body earns no flag bonus.
+                plaus = leet_body_dict_fraction(text)
                 flag_bonus = 0.45 * plaus
         except re.error:
             flag_bonus = 0.0

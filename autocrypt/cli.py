@@ -9,7 +9,6 @@ import re
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
-from pathlib import Path
 
 from autocrypt.core import Context, fingerprint, search
 from autocrypt.scoring import assess
@@ -54,7 +53,8 @@ def solve_data(data, *, flag_format=r"\w{1,40}\{.*?\}", timeout=20.0, top=200,
                progress_callback=None, flag_format_explicit=False, verbose=False,
                strict=False, fast=False, deep=False, max_depth=5,
                failure_log_path=None, beam_width=None, key="", profile="flag",
-               node_budget=None, solved_chains=""):
+               node_budget=None, solved_chains="", smartblob=None,
+               smartblob_source=""):
     """Run the existing fingerprint/search pipeline for both CLI and UI.
 
     ``node_budget`` enables Phase 6 smart mode: termination is governed by a
@@ -106,19 +106,63 @@ def solve_data(data, *, flag_format=r"\w{1,40}\{.*?\}", timeout=20.0, top=200,
                   beam_width=beam_width if beam_width is not None else 64,
                   key=key, node_budget=node_budget, learned_prior=learned)
     ctx.search_t0 = time.monotonic()
+    # Phase 7: Smartblob Identifier. The switch is read HERE (the pipeline
+    # entry point) and nowhere else. When ON, the identifier runs as a
+    # *diagnostic* pre-step: it computes a canonical identity (family /
+    # signature / recursive unwrap chain / group key) surfaced in stats and the
+    # standalone --identify command. It never alters the search payload, so ON
+    # yields bit-identical solve results to OFF (ON only adds identity metadata,
+    # never changing how a blob is solved). When OFF the pipeline is
+    # bit-identical to pre-Phase-7 behavior: the module is never imported and
+    # nothing is added to ctx.stats. The hyphen-hex detection fix in the
+    # fingerprint (a bug fix) stays on regardless.
+    payload = data
+    _id = None
+    try:
+        from autocrypt import blobidentifier as _id0
+        _id = _id0
+    except Exception:
+        _id = None
+    if _id is not None:
+        _enabled, _src = _id.resolve_enabled(smartblob, smartblob_source)
+        print(f"[smartblob] {'ON' if _enabled else 'OFF'} (source: {_src})",
+              file=sys.stderr)
+        if _enabled:
+            # Never let a blob-identifier failure break a solve: on any error,
+            # record the failure without touching the pipeline.
+            try:
+                _idr = _id.identify(data)
+                _chain = tuple(_idr["unwrap_chain"])
+                ctx.stats.setdefault("smartblob", {})
+                ctx.stats["smartblob"] = {
+                    "enabled": True, "source": _src, "family": _idr.get("family"),
+                    "signature": _idr["signature"].get("shape"),
+                    "group_key": _idr.get("group_key"),
+                    "unwrap_chain": list(_chain),
+                    "adopted_unwrap": False,
+                }
+            except Exception as _id_err:
+                ctx.stats.setdefault("smartblob", {})
+                ctx.stats["smartblob"] = {"enabled": False,
+                                          "source": _src, "error": repr(_id_err)}
+        else:
+            pass
+    else:
+        print(f"[smartblob] OFF (source: module unavailable)", file=sys.stderr)
+        ctx.preamble = ()
     pool = None
-    if jobs > 1 and data and len(data) >= 128:
+    if jobs > 1 and payload and len(payload) >= 128:
         pool = ProcessPoolExecutor(max_workers=jobs)
         ctx.pool = pool
     import autocrypt.solvers as _solvers
     _exact_res = None
     try:
-        _txt = data.decode("utf-8")
+        _txt = payload.decode("utf-8")
     except Exception:
         _txt = ""
     if _txt and ("functools.cache" in _txt or "def " in _txt):
         try:
-            _items = list(_solvers.solve_linear_recurrence(data, ctx))
+            _items = list(_solvers.solve_linear_recurrence(payload, ctx))
         except Exception:
             _items = []
         if _items:
@@ -141,7 +185,7 @@ def solve_data(data, *, flag_format=r"\w{1,40}\{.*?\}", timeout=20.0, top=200,
         res = _exact_res
     else:
         try:
-            res = search(data, ctx, top=top, max_depth=max_depth)
+            res = search(payload, ctx, top=top, max_depth=max_depth)
         finally:
             if ctx.pool is not None:
                 ctx.pool.shutdown(wait=False, cancel_futures=True)
@@ -255,6 +299,17 @@ def build_parser():
     p.add_argument("--solved-chains", metavar="PATH", default="",
                    help="Phase 6 learning snapshot (solved_chains.jsonl), read-only; "
                         "boosts solver priors deterministically in smart mode")
+    _sb = p.add_mutually_exclusive_group()
+    _sb.add_argument("--smartblob", action="store_true",
+                     help="Phase 7: force the Smartblob Identifier ON for this run "
+                          "(overrides env var and saved setting)")
+    _sb.add_argument("--no-smartblob", action="store_true",
+                     help="Phase 7: force the Smartblob Identifier OFF for this run "
+                          "(overrides env var and saved setting)")
+    p.add_argument("--identify", action="store_true",
+                   help="Phase 7: print blob identity/signature/unwrap chain/grouping "
+                        "for the given input(s) (standalone debugging tool; ignores "
+                        "the smartblob switch)")
     p.add_argument("--failures", metavar="PATH",
                    help="JSONL log of undecoded inputs (default: failures.jsonl); also read by --replay")
     p.add_argument("--replay", action="store_true",
@@ -279,6 +334,42 @@ def _self_update():
     return do_update()
 
 
+def run_identify(files) -> int:
+    """Standalone Smartblob Identifier command. Works regardless of the switch
+    (it is a debugging tool). Identifies one or more blobs and clusters
+    identical-construction members by group key."""
+    from autocrypt import blobidentifier as bi
+    paths = [f for f in files if f != "-"]
+    if not paths:
+        data = sys.stdin.buffer.read()
+        idr = bi.identify(data)
+        print("Blob identity:")
+        print(f"  family   : {idr['family']}")
+        print(f"  group_key: {idr['group_key']}")
+        print(f"  shape    : {idr['signature']['shape']}")
+        print(f"  digest   : sha256:{idr['signature']['sha256_prefix']} "
+              f"({idr['signature']['length']} bytes)")
+        print(f"  unwrap   : {' -> '.join(idr['unwrap_chain']) or '(none)'}")
+        return 0
+    rep = bi.identify_many(paths)
+    for err in rep["errors"]:
+        print(f"autocrypt: skipped {err}", file=sys.stderr)
+    print(f"Identified {len(rep['items'])} blob(s), {len(rep['groups'])} group(s):")
+    for gk, members in sorted(rep["groups"].items()):
+        print(f"\n  group {gk!r} ({len(members)} member(s))")
+        for m in members:
+            print(f"      {m}")
+    for r in rep["items"]:
+        print(f"\n{r['path']}:")
+        print(f"  family   : {r['family']}")
+        print(f"  group_key: {r['group_key']}")
+        print(f"  shape    : {r['signature']['shape']}")
+        print(f"  digest   : sha256:{r['signature']['sha256_prefix']} "
+              f"({r['signature']['length']} bytes)")
+        print(f"  unwrap   : {' -> '.join(r['unwrap_chain']) or '(none)'}")
+    return 1 if not rep["items"] else 0
+
+
 def main(argv=None):
     # A recovered plaintext may contain bytes that the console codec (e.g.
     # cp1252) cannot encode; replace them instead of crashing the whole run
@@ -299,6 +390,10 @@ def main(argv=None):
         build_parser().error(f"--top must be nonnegative (got {args.top})")
     if args.timeout <= 0:
         build_parser().error(f"--timeout must be positive (got {args.timeout})")
+    if args.identify:
+        if args.json:
+            build_parser().error("--identify cannot be combined with --json")
+        return run_identify(args.file)
     if args.no_color:
         import autocrypt.ui as ui
         ui.COLOR_ENABLED = False
@@ -359,6 +454,8 @@ def main(argv=None):
         print(f"autocrypt: {exc}", file=sys.stderr)
         return 2
 
+    _sb_flag = True if args.smartblob else (False if args.no_smartblob else None)
+    _sb_src = "cli flag" if _sb_flag is not None else ""
     try:
         fp, results, ctx = solve_data(
             data, flag_format=args.flag_format, timeout=args.timeout, top=args.top,
@@ -374,6 +471,7 @@ def main(argv=None):
             node_budget=(args.node_budget if args.node_budget is not None
                          else (2500 if args.smart else None)),
             solved_chains=args.solved_chains,
+            smartblob=_sb_flag, smartblob_source=_sb_src,
         )
         if ctx.bug_log:
             for bname, typ, tb in ctx.bug_log:

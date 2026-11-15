@@ -7,7 +7,7 @@ linear-factor splitting, then verifying each candidate exactly over Z.
 
 The degree is small (<= ~12) so naive polynomial arithmetic is plenty fast.
 """
-import math, random
+import random
 
 def poly_mod(p, m):
     return [x % m for x in p]

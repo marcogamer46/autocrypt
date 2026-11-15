@@ -7,7 +7,6 @@ import re
 
 from autocrypt.core import solver
 from autocrypt.scoring import assess, quadgram_score, flag_plausibility, english_confidence
-import autocrypt.solvers as S
 
 _ALPHA25 = "ABCDEFGHIKLMNOPQRSTUVWXYZ"   # I/J merged
 
@@ -261,7 +260,10 @@ def _z85_decode(s):
                 return None
             v = v * 85 + idx
         n = _Z85_SIZES.get(len(group))
-        if n is None or v >= 85 ** len(group):
+        # A trailing partial group must still fit its byte count; checking
+        # against 85**len(group) is too loose and lets values that overflow
+        # n bytes survive to to_bytes() (OverflowError).
+        if n is None or v >= 256 ** n:
             return None
         out += v.to_bytes(n, "big")
     return bytes(out)

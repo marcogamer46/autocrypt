@@ -6,6 +6,8 @@ PY=".venv/Scripts/python.exe"
 [ -f "$PY" ] || PY=python3
 # Tests must not append to the default failures.jsonl in the repo root.
 export AUTOCRYPT_NO_FAILURES_LOG=1
+# Match run_tests.sh: surface any unexpected solver exception as a failure.
+export AUTOCRYPT_STRICT=1
 PASS=0; FAIL=0; ERR=0
 : > tests_results.log
 for f in tests/test_*.py; do

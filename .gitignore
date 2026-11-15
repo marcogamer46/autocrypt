@@ -43,3 +43,4 @@ solved_chains_*.jsonl
 build/
 _distcheck/
 _wheelvenv/
+heartbeat.log

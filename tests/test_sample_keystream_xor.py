@@ -41,6 +41,11 @@ def pipeline():
 
 
 def main():
+    if not CHALLENGE.exists():
+        # online_train/ is deliberately gitignored leaked-flag training data; a
+        # fresh clone won't have it, so skip cleanly instead of breaking.
+        print("sample-keystream-xor: SKIP (missing online_train dependency)")
+        return 0
     ok, note = pipeline()
     print(f"sample-keystream-xor: {'PASS' if ok else 'FAIL'} ({note})")
     return 0 if ok else 1

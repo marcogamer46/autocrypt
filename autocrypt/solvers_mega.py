@@ -24,12 +24,10 @@ import io
 import math
 import re
 import string
-import struct
-import unicodedata
 import zipfile
 
 from autocrypt.core import solver
-from autocrypt.scoring import assess, WORDS
+from autocrypt.scoring import assess
 
 # ---------------------------------------------------------------------------
 # helpers
@@ -148,6 +146,11 @@ def solve_base92(data, ctx):
         return
     out = n.to_bytes((n.bit_length() + 7) // 8, "big")
     if out:
+        # Junk guard: base92 over arbitrary ASCII decodes to random bytes; only
+        # emit when the result is mostly printable ASCII (i.e. plausibly text),
+        # mirroring the printable/entropy threshold sibling solvers apply.
+        if sum(32 <= b < 127 or b in (9, 10, 13) for b in out) / max(1, len(out)) < 0.85:
+            return
         yield from _emit(ctx, out, "base92")
 
 

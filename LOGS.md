@@ -1056,3 +1056,96 @@ frst before goping to this one" — close the three roadmap gaps before the new 
 - Wired `--node-budget`/`--smart`/`--solved-chains`; UI menu 7 appended intact 1–6.
 - Tests: `tests/test_smart.py` (9) green; `run_tests.sh` 43/43; `test_matrix.py` 0;
   `run_all_tests.sh` green. Bumped 0.11.10 -> 0.11.11.
+
+## 2026-11-15 — Phase 7: Smartblob Identifier (0.11.12)
+
+Built the "blob identifier" as a switchable, first-class pre-step.
+
+- New `autocrypt/blobidentifier.py`: canonical signature (shape+digest), recursive
+  unwrap (reuses `core._free_fixpoint` + hyphen-separated hex), group key, batch
+  grouping (`identify_many`), and switch resolution (`resolve_enabled`) with
+  persisted config in `~/.autocrypt/autocrypt_settings.json`.
+- `cli.solve_data()` reads the switch in exactly one place; precedence
+  override > env > saved > default ON; prints mode+source to stderr. ON adopts the
+  unwrap chain as `ctx.preamble` (search roots at the innermost layer); OFF is
+  bit-identical to pre-Phase-7.
+- `core.Context.preamble` field; root node seeded with it in `search`.
+- CLI `--smartblob`/`--no-smartblob` (mutually exclusive) + standalone
+  `--identify` command (grouping works regardless of the switch).
+- UI settings menu item 7 toggles/persists the switch; `_solve` forwards it.
+- Tests `tests/test_blobidentifier.py` all pass (precedence, persistence, unwrap,
+  signatures, OFF parity, ON behavior, env, CLI flags, grouping, UI toggle).
+- Heartbeat: note false positive when heartbeat.py's own docstring/self-test lines
+  are read into the transcript; hardening queued for a later pass.
+
+## 2026-11-15 — Phase 7 follow-up: non-invasive identifier + review cleanups
+
+A 3-agent review pass + full-suite re-run found real regressions in the first
+adoption design and several cleanups. The shipped design is the corrected one.
+
+- **Adoption removed (regression fix).** The initial design fed the unwrapped root
+  into search via `ctx.preamble`. That made ON *worse* than OFF: the root was
+  treated as input-as-is (floored at 0.96), so correct answers got buried under
+  false positives. Reproduced as blind-suite regressions (ON 19/25 vs OFF 24/25)
+  on base64/hex/multi-layer wrapped random-prefix flags. The identifier is now a
+  pure diagnostic pre-step: it computes family/signature/unwrap-chain/group-key
+  into `ctx.stats["smartblob"]` and never alters the payload. ON solve results are
+  bit-identical to OFF.
+- **base32/base64 decode ordering**: base32 now requires a canonical uppercase-only
+  alphabet, so mixed-case base64 (incl. swapcase-b64) is no longer misread as base32.
+- **hyphen-hex**: per-token optional `0x` prefix now allowed.
+- **Group key**: truncated shapes carry a digest tiebreaker (`shape_truncated`).
+- **identify_many** surfaces skipped/unreadable files; `run_identify` exits non-zero
+  when nothing is identified; `--identify --json` is rejected.
+- **UI** honors env-overridesaved precedence (falls back to the in-memory toggle
+  only when no saved value exists).
+- Dead/unused imports removed across core/cli/czroots/watcher/solvers_*/stego.
+- Test robustness: rank-only assertions in RSA/family/E4 suites (no wall-clock
+  gates); online_train-dependent tests skip cleanly when the gitignored training
+  data is absent (fresh-clone safe).
+- Full `run_all_tests.sh` green after all changes.
+
+Pending (awaiting user approval): deletion of gitignored scratch/generated files and
+build artifact dirs (blocked by the auto-mode destructive-action gate).
+
+## Smart-mode + whole-package scan (0.11.13)
+
+Ran a 25-agent scan + adversarial verify over the package. Applied the confirmed
+low-risk fixes and documented the rest.
+
+- **Short flag bodies now score**: `_token_is_dict` in `scoring.py` (full wordlist)
+  makes `sphinx_of`-style bodies score ≥ 0.5; junk stays at 0. Fixes short-flag
+  suppression in default and smart modes. New `tests/test_smart_improvements.py`
+  (8 checks, all green).
+- **scytale inverse fixed**: solver used the forward permutation; now the true
+  inverse (column-fill → row-read). 0/30000 mismatches vs the repo's own generator.
+- **hint-secret-xor multi-byte key fixed**: `key=0x..` now decodes via
+  `bytes.fromhex` (was `bytes([int(...,16)])`, which dropped >1-byte keys).
+- **PKCS#7 validator fixed** (`scoring._is_valid_pkcs7`): correct block-size
+  modulus and pad-fit check.
+- **Z85 decoder fixed** (`solvers_pack6._z85_decode`): trailing group now guarded by
+  byte count (`256**n`), fixing an uncaught `OverflowError`; 20k-input fuzz clean.
+- **Cracked short XOR no longer emits identity/no-op claims** (was spurious noise
+  out-ranking genuine decodes).
+- Removed dead code: `import gzip`, `_EC_BASE_RE`, `_ec_order`, inline
+  `_VIG_BUILTIN_KEYS` duplicate.
+- Documented (not changed): wordlist-loader triplication, hint-decrypt logic
+  triplication, local-leet drift in `solve_xor_repeating`, core.py columnar/playfair
+  skip-gate (investigated; enabling it regresses plain known-prefix recovery, so
+  kept as a deliberate tradeoff), and the blobidentifier wrapped-flag rank-flake
+  (pre-existing ranking interplay). Unverified raw reports from other modules are
+  listed in PROGRESS.md for later triage.
+## 2026-11-15 — 0.11.14: smartblob ranking fixes + comprehensive scan
+
+- Fixed wrapped-flag ranking regression (`b64_hex_b64`): as-is reveal recording for
+  flag-shaped decoded nodes; downgrade of statistical `cracked ...` recoveries that
+  don't improve on the recorded ancestor; early-return FOUND guard requires no
+  flag-shaped ancestor. `core.py`.
+- Blob identifier strictness: Ascii85 only under Adobe `<~ ~>` framing; octal/decimal
+  byte-list min tokens 3. `blobidentifier.py`.
+- 33/33 focused tests green (`test_blobidentifier.py`, `test_smartblob_improvements.py`).
+- Comprehensive whole-package scan (64 agents): 56 findings, 55 confirmed after
+  adversarial verification. 34 verified behavior-neutral cleanups catalogued (not
+  applied — pass was cut short by request); remaining findings documented with
+  rationale. See PROGRESS.md 0.11.14.
+- Version bumped to 0.11.14.

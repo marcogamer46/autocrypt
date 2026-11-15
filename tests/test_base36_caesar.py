@@ -58,6 +58,11 @@ def pipeline_engages():
 
 
 def main():
+    if not CHALLENGE.exists():
+        # online_train/ is deliberately gitignored leaked-flag training data; a
+        # fresh clone won't have it, so skip cleanly instead of breaking.
+        print("base36-caesar: SKIP (missing online_train dependency)")
+        return 0
     ok1, note1 = solver_direct()
     ok2, note2 = pipeline_engages()
     print(f"base36-caesar direct : {'PASS' if ok1 else 'FAIL'} ({note1})")

@@ -77,10 +77,42 @@ def test_settings_menu_accepts_key(monkeypatch=None):
         builtins.input = real_input
 
 
+def test_smart_mode_prompts_and_captures_key(monkeypatch=None):
+    """Phase 6: smart search (option 7) must prompt for and capture a cipher
+    key — same as the normal-solve path — and forward it with the node budget."""
+    import autocrypt.ui as ui
+    import builtins
+    real_input = builtins.input
+    captured = {}
+
+    def fake_show(data, settings, params):
+        captured["key"] = settings.get("key")
+        captured["budget"] = settings.get("node_budget")
+        return type("R", (), {"status": "FOUND", "failures": [],
+                              "__iter__": lambda s: iter([])})()
+
+    # menu choice -> node budget -> key (then post-solve quits)
+    inputs = iter(["7", "1500", "lemon"])
+    builtins.input = lambda prompt="": next(inputs)
+    ui._paste = lambda: b"some ciphertext"
+    orig_show, orig_post = ui._show, ui._post_solve
+    ui._show = fake_show
+    ui._post_solve = lambda *a, **k: "quit"
+    try:
+        rc = ui.interactive()
+        assert rc == 0
+        assert captured.get("key") == "lemon", "smart mode did not capture the key"
+        assert captured.get("budget") == 1500, "node budget was not forwarded"
+    finally:
+        builtins.input = real_input
+        ui._show, ui._post_solve = orig_show, orig_post
+
+
 def main():
     test_key_forwarded_to_solve_data()
     test_blank_key_forwarded_as_empty()
     test_settings_menu_accepts_key()
+    test_smart_mode_prompts_and_captures_key()
     print("UI-PHASE5: ALL OK")
 
 

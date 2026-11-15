@@ -538,11 +538,19 @@ def solve_hill2(data, ctx):
         s = "".join(_A[(ia * x + ib * y) % 26] + _A[(ic * x + id_ * y) % 26] for x, y in pairs)
         full.append((quadgram_score(s), s, (ia, ib, ic, id_)))
     full.sort(reverse=True)
+    emitted = 0
     for i, (qs, s, key) in enumerate(full[:5]):
         sc = assess(s.lower().encode())[0]
         if i == 0 and (len(full) < 2 or qs - full[1][0] > .25):
             sc = max(sc, .65)   # clear winner by quadgram margin
-        yield s.lower().encode(), "hill-2x2", {"inv_key": list(key)}, sc
+        # Junk guard: a genuine Hill decode reads as English (high assess), so
+        # emit only when the candidate clears an absolute floor or is a decisive
+        # quadgram winner over the runner-up. Avoids emitting 5 junk rows on
+        # every non-Hill alphabetic sample.
+        if sc >= 0.50 or (i == 0 and len(full) >= 2 and qs - full[1][0] > 0.35):
+            if emitted < 3:
+                emitted += 1
+                yield s.lower().encode(), "hill-2x2", {"inv_key": list(key)}, sc
 
 
 # ---------------------------------------------------------------- Ook!

@@ -8,7 +8,7 @@ import re
 import string
 
 from autocrypt.core import solver
-from autocrypt.scoring import assess, plain_text_score
+from autocrypt.scoring import assess
 import autocrypt.solvers as S
 import autocrypt.solvers_more as SM  # late-bound: breaks the solvers<->solvers_more import cycle
 

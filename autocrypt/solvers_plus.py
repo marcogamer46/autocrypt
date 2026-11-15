@@ -1,15 +1,12 @@
 """More techniques: shared-prime RSA, dp/dq leak, discrete log (BSGS + Pohlig-Hellman),
 LCG recovery, MT19937 prediction, hash cracking, ECB detection."""
 from __future__ import annotations
-import hashlib
 import itertools
 import math
-import random
 import re
-import string
 
 from autocrypt.core import solver
-from autocrypt.scoring import assess, WORDS
+from autocrypt.scoring import assess
 import autocrypt.solvers as S
 import autocrypt.solvers_more as SM  # module namespace (late-bound) breaks an import cycle:
 # test_* may import autocrypt.solvers_more first -> solvers -> solvers_plus -> solvers_more

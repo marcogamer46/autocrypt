@@ -12,7 +12,6 @@ import re
 
 from autocrypt.core import solver
 from autocrypt.scoring import assess, quadgram_score, flag_plausibility, english_confidence
-import autocrypt.solvers as S
 
 _BASE26 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 _KEYS = [

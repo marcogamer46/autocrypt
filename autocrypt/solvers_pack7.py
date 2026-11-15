@@ -7,10 +7,8 @@ import ast
 import base64
 import binascii
 import hashlib
-import itertools
 import math
 import re
-import struct
 
 from autocrypt.core import solver
 from autocrypt.scoring import assess, flag_plausibility, quadgram_score, english_confidence, leet_body_dict_fraction
@@ -978,7 +976,11 @@ def solve_xor_short(data, ctx):
             best = (sc, out, bytes(key), L)
     if best and best[0] >= .55:
         sc, out, key, L = best
-        yield out, "Cracked short XOR", {"key": key.hex(), "key_len": L, "_statistical": True}, min(.95, .6 + .35 * sc)
+        # A zero/identity key (out == raw) is a no-op, not a solve; claiming a
+        # "cracked" result on the unchanged input is spurious and only crowds
+        # out genuine decodes in stacked chains.
+        if out != raw:
+            yield out, "Cracked short XOR", {"key": key.hex(), "key_len": L, "_statistical": True}, min(.95, .6 + .35 * sc)
 
 
 # ------------------------------------------------------------ hash cracking

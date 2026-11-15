@@ -9,7 +9,6 @@ from __future__ import annotations
 import binascii
 import io
 import re
-import string
 import zipfile
 
 from autocrypt.core import solver

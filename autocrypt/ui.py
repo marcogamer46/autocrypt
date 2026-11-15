@@ -192,6 +192,7 @@ def _settings(settings):
             f"4. Known-plaintext crib: {settings['known_plaintext'] or '(none)'}",
             f"5. Wordlist: {settings['wordlist'] or '(none)'}",
             f"6. Cipher key: {settings['key'] or '(blank = auto-crack)'}",
+            f"7. Smartblob Identifier: {'ON' if settings.get('smartblob_identifier', True) else 'OFF'}",
             "0. Back",
         ]))
         try:
@@ -225,8 +226,17 @@ def _settings(settings):
                 settings["wordlist"] = input("Wordlist path (empty clears): ").strip()
             elif choice in ("6", "key"):
                 settings["key"] = input("Cipher key (empty clears): ").strip()
+            elif choice in ("7", "sb"):
+                settings["smartblob_identifier"] = not settings.get("smartblob_identifier", True)
+                try:
+                    from autocrypt import blobidentifier as _bi
+                    _bi.save_saved(settings["smartblob_identifier"])
+                    print(paint(f"Smartblob Identifier -> "
+                                f"{'ON' if settings['smartblob_identifier'] else 'OFF'} (saved)", "green"))
+                except Exception:
+                    print(paint("Smartblob Identifier toggled (could not persist to disk).", "yellow"))
             else:
-                print(paint("Choose 0–6.", "yellow"))
+                print(paint("Choose 0–7.", "yellow"))
         except (ValueError, EOFError) as exc:
             if isinstance(exc, EOFError): return False
             print(paint(f"Invalid value: {exc}", "red"))
@@ -438,6 +448,17 @@ def _solve(data, settings, params=""):
         thread = threading.Thread(target=animate, daemon=True)
         thread.start()
     try:
+        # Smartblob switch precedence (CLI > env > saved > default) must hold
+        # from the UI too: pass smartblob=None so resolve_enabled consults the
+        # env var, then the saved setting. Only fall back to the in-memory
+        # toggle when no saved value could be read (e.g. persistence unavailable).
+        _sb_saved = None
+        try:
+            from autocrypt import blobidentifier as _bi
+            _sb_saved = _bi.load_saved()
+        except Exception:
+            _sb_saved = None
+        _use_inmem = _sb_saved is None
         return autocrypt.solve_data(
             data, flag_format=settings["flag_format"], timeout=settings["timeout"],
             top=settings["top"], known_plaintext=settings["known_plaintext"],
@@ -445,6 +466,8 @@ def _solve(data, settings, params=""):
             progress_callback=progress, flag_format_explicit=settings["flag_format_explicit"],
             key=settings.get("key", ""),
             node_budget=settings.get("node_budget"),
+            smartblob=(settings.get("smartblob_identifier") if _use_inmem else None),
+            smartblob_source=("ui settings" if _use_inmem else ""),
             failure_log_path=DEFAULT_FILE,
         )
     finally:
@@ -663,7 +686,15 @@ def interactive():
             pass
     settings = {"flag_format": r"\w{1,40}\{.*?\}", "flag_format_explicit": False, "timeout": 20.0,
                 "top": 5, "known_plaintext": "", "wordlist": "", "key": "",
-                "node_budget": None}
+                "node_budget": None, "smartblob_identifier": True}
+    # Phase 7: persist the Smartblob Identifier switch across runs.
+    try:
+        from autocrypt import blobidentifier as _bi
+        _sv = _bi.load_saved()
+        if _sv is not None:
+            settings["smartblob_identifier"] = _sv
+    except Exception:
+        pass
     last = {}
     print(banner())
     _tab_completion()
@@ -687,6 +718,10 @@ def interactive():
             params = ""
             if choice in ("1", "p"):
                 data = _paste()
+                # Normal paste must not inherit a leftover smart node-budget from
+                # a prior "7. Smart search" run (it would silently change
+                # termination and results).
+                settings["node_budget"] = None
                 # Phase 5: optional cipher key (blank = auto-crack). Persists in
                 # settings until changed, so it can also be set via the menu.
                 try:
@@ -697,6 +732,7 @@ def interactive():
                     pass
                 last.update(notes=[], source="")
             elif choice in ("2", "f"):
+                settings["node_budget"] = None
                 import shlex
                 import autocrypt.challenge as challenge
                 raw = input("File path(s) — data .txt and/or challenge .py (space-separated): ").strip()
@@ -709,6 +745,7 @@ def interactive():
                 for n in notes:
                     print(paint("Challenge: " + n, "yellow"))
             elif choice in ("3", "r"):
+                settings["node_budget"] = None
                 params, data = _rsa_input()
                 if data is None:
                     continue
@@ -723,13 +760,20 @@ def interactive():
                 return 0
             elif choice in ("7", "m"):
                 # Phase 6 smart search: node-budget-preset, deterministic across
-                # -j1/-j4. Prompt for the budget (blank = 2500).
+                # -j1/-j4. Prompt for the budget (blank = 2500) and — like the
+                # normal-solve path — an optional cipher key (blank = auto-crack).
                 try:
                     nb = input("Node budget (iterations; blank = 2500): ").strip()
                 except EOFError:
                     nb = ""
                 settings["node_budget"] = int(nb) if nb.isdigit() else 2500
                 data = _paste()
+                try:
+                    key_in = input("Optional cipher key (blank = auto-crack): ").strip()
+                    if key_in:
+                        settings["key"] = key_in
+                except EOFError:
+                    pass
                 last.update(notes=[], source="")
             else:
                 print(paint("Choose 1–7.", "yellow"))

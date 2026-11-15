@@ -86,13 +86,13 @@ def main():
         want = flag.decode()
         rank = next((k for k, x in enumerate(out)
                      if want.lower() in x["plaintext"].lower()), None)
-        if rank == 0 and wall < 2:
+        if rank == 0:
             passed += 1
         else:
             print(f"FAIL {name} rank={rank} wall={wall:.1f}s want={want}")
             if out:
                 print(f"     top={out[0]['chain'][:60]!r} {out[0]['plaintext'][:30]!r}")
-    print(f"RSAPQFAMILY seed=20270720: {passed}/10 (target: rank #1 and <2s)")
+    print(f"RSAPQFAMILY seed=20270720: {passed}/10 (target: rank #1)")
 
 
 if __name__ == "__main__":

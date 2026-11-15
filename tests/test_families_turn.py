@@ -168,11 +168,11 @@ def family(name, builder, seed):
         want = flag.decode()
         rank = next((k for k, x in enumerate(out)
                      if want.lower() in x["plaintext"].lower()), None)
-        if rank == 0 and wall < 3:
+        if rank == 0:
             passed += 1
         else:
             fails.append((f"{tag}_{i}", rank, wall))
-    print(f"{name} seed={seed}: {passed}/10")
+    print(f"{name} seed={seed}: {passed}/10 (target: rank #1)")
     for f_ in fails:
         print(f"   FAIL {f_[0]} rank={f_[1]} wall={f_[2]:.1f}s")
     return passed

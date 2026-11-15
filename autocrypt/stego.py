@@ -8,8 +8,6 @@ from __future__ import annotations
 
 import io
 import re
-import struct
-import zlib
 
 from autocrypt.core import solver
 from autocrypt.scoring import assess

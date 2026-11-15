@@ -6,7 +6,6 @@ import binascii
 import bisect
 import bz2
 import collections
-import gzip
 import hashlib
 import hmac
 import importlib
@@ -114,7 +113,7 @@ def solve_hex(data, ctx):
     # tokens — byte-payloads of odd length (e.g. a 13-byte flag) would otherwise
     # never parse.
     toks = []
-    for t in re.split(r"[\s,:;]+", txt):
+    for t in re.split(r"[\s,:;-]+", txt):
         t = t.strip().lower()
         if t.startswith("0x"):
             t = t[2:]
@@ -442,7 +441,10 @@ def solve_morse(data, ctx):
             raw = raw.strip()
             if not raw:
                 continue
-            letters = [_MORSE[t] for t in raw.split() if t in _MORSE]
+            # Preserve non-morse tokens (flag shell chars like {} _ [] () and
+            # unknown punctuation) verbatim instead of dropping them, so a
+            # morse blob carrying a flag shape decodes back to its full form.
+            letters = [_MORSE.get(t, t) for t in raw.split()]
             if letters:
                 words.append("".join(letters))
         out = " ".join(words)
@@ -629,6 +631,25 @@ def _top_texts(text, variants, count=3):
     ranked = sorted(((_rank_score(out), out, method, params) for out, method, params in variants),
                     reverse=True, key=lambda x: x[0])
     return ranked[:count]
+
+
+def _flag_body_large_frac(text):
+    """Fraction of flag-body tokens that appear in the large general wordlist
+    (with a trailing-plural strip). Complements leet_body_dict_fraction for
+    short CTF bodies whose words fall outside the small _COMMON set (e.g.
+    'sphinx_of' -> 'sphinx' + 'of')."""
+    m = re.search(r"[A-Za-z0-9_]{1,40}\{([^{}\s]{0,300})\}", str(text))
+    if not m:
+        return 0.0
+    body = m.group(1)
+    toks = [t for t in re.split(r"[\s_\-]+", body.lower()) if any(ch.isalpha() for ch in t)]
+    if not toks:
+        return 0.0
+    vocab = _large_wordlist()
+    if not vocab:
+        return 0.0
+    hits = sum(1 for t in toks if t in vocab or t.rstrip("s") in vocab)
+    return hits / len(toks)
 
 
 # A larger general English vocabulary (repo-root wordlist) is used only to
@@ -1252,10 +1273,7 @@ def solve_vigenere(data, ctx):
             candidates.append((score, plain, mode, "".join(chr(65 + k) for k in actual)))
     # A supplied wordlist can supply the key directly (short ciphertexts cannot
     # be attacked statistically, but dictionary keys can be tried exhaustively).
-    _builtin = [w.encode() for w in (
-        "key secret password flag ctf crypto cipher lemon pass admin hello world test "
-        "cat dog abc abcd picoctf secure vigenere caesar encrypt decrypt python hacker "
-        "cyber security academy pico thm htb root toor letmein qwerty").split()]
+    _builtin = [w.encode() for w in _VIG_BUILTIN_KEYS]
     if _kbm and _word and _word.isalpha() and 2 <= len(_word) <= 24:
         _builtin.insert(0, _word.lower().encode())
     for raw in _builtin + list(ctx.wordlist[:50_000]):
@@ -1381,6 +1399,29 @@ def solve_rail(data, ctx):
         yield out, method, params, score
 
 
+def _scytale_decrypt(text: str, rows: int) -> str:
+    """True inverse of the scytale transposition used by the benchmark generator.
+
+    The generator ()gen_chains._scytale) lays plaintext row-major into a
+    ``rows`` x ``cols`` grid (padded, then the trailing padding is stripped
+    AFTER the column-major read).  Decryption is therefore: split the
+    ciphertext into columns of height ``rows`` (the last column may be
+    short/partial after the stripped padding), then read row-major.  Reading
+    column-major again (the naive ``text[r*cols+c]`` formula) is NOT the
+    inverse in general -- it only happens to work on square grids or by luck
+    of another row count, and fails on most rectangular layouts.
+    """
+    cols = []
+    for pos in range(0, len(text), rows):
+        cols.append(text[pos:pos + rows])
+    out = []
+    for r in range(rows):
+        for col in cols:
+            if r < len(col):
+                out.append(col[r])
+    return "".join(out).rstrip(" ")
+
+
 @solver("scytale", lambda fp: _text_prior(fp))
 def solve_scytale(data, ctx):
     try:
@@ -1389,12 +1430,22 @@ def solve_scytale(data, ctx):
         return
     variants = []
     for rows in range(2, min(20, len(text))):
-        cols = math.ceil(len(text) / rows)
-        out = "".join(text[r * cols + c] for c in range(cols) for r in range(rows)
-                      if r * cols + c < len(text))
+        out = _scytale_decrypt(text, rows)
         variants.append((out, "scytale", {"rows": rows}))
-    for score, out, method, params in _top_texts(text, variants, 2):
-        yield out, method, params, score
+    if "{" in text or "_" in text:
+        # Flag-shaped inputs: prioritize by flag-body dictionary evidence first
+        # (large wordlist + leet-aware), then by rank score, and keep more
+        # candidates so the genuine scytale survives to core ranking.
+        variants.sort(key=lambda v: (max(leet_body_dict_fraction(v[0]),
+                                         _flag_body_large_frac(v[0])),
+                                     _rank_score(v[0])),
+                      reverse=True)
+        chosen = variants[:8]
+    else:
+        chosen = [(out, method, params)
+                  for _, out, method, params in _top_texts(text, variants, 2)]
+    for out, method, params in chosen:
+        yield out, method, params, _rank_score(out)
 
 
 def _columnar_decrypt(text, order):
@@ -4256,7 +4307,6 @@ def solve_dlp_composite_smooth(data, ctx):
 
 # -------------------------------------------------- Elliptic-curve DLP ----
 _EC_KEY_RE = re.compile(r"(?m)^\s*(p|a|b|gx|gy|qx|qy|n|h)\s*=\s*([0-9a-fA-Fx_]+)\s*$")
-_EC_BASE_RE = re.compile(r"(?m)^\s*(p|a|b)\s*=\s*([0-9a-fA-Fx_]+)\s*$")
 
 
 def _ec_parse_ints(text):
@@ -4303,16 +4353,6 @@ def _ec_mul(k, P, p, a):
         P = _ec_add(P, P, p, a)
         k >>= 1
     return R
-
-
-def _ec_order(G, p, a, cap):
-    """Order of G by repeatedly doubling-free accumulation (cap-guarded)."""
-    P = G
-    order = 1
-    while P is not None and order <= cap:
-        P = _ec_add(P, G, p, a)
-        order += 1
-    return order if P is None else None
 
 
 def _ec_bsgs(G, Q, p, a, order):
@@ -4576,7 +4616,7 @@ def solve_hint_secret_xor(data, ctx):
     ks = re.search(r"(?m)^\s*key\s*=\s*0x([0-9a-fA-F]+)", text)
     if ks:
         try:
-            _add(bytes([int(ks.group(1), 16)]))
+            _add(bytes.fromhex(ks.group(1)))
         except ValueError:
             pass
     sm = re.search(r"(?m)^\s*secret_bytes\s*=\s*0x([0-9a-fA-F]+)", text)
