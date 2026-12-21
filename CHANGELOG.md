@@ -4,6 +4,36 @@ All notable changes to AutoCrypt are recorded here. Format: version → notable
 changes. See `PROGRESS.md` for detailed work logs and `LOGS.md` for the
 chronological session record.
 
+## 0.11.15 — reliability, speed & real-challenge accuracy upgrades
+
+- **Core deadline & timing fix (`autocrypt/core.py`)**: kept the per-solver
+  `ctx.deadline` slice active across the full generator iteration loop instead
+  of restoring it at generator creation; recorded true per-solver execution
+  times in `ctx.solver_times`. Gives `RSA-extra` its factoring slice alongside
+  `RSA`, and gives `dlp-composite-smooth` a bounded 20s slice for 2048-bit
+  smooth moduli. Fixes `dlp_neg` overrun (70s ERR -> 20.4s PASS).
+- **Unprefixed hex parser & factoring guards (`autocrypt/solvers_more.py`)**:
+  upgraded `_vals()` to parse unprefixed hex big-int assignments (with `_`
+  separators and word-boundary rejection) without corrupting decimal `e=65537`
+  or short words. Guarded `RSA-extra` against tiny nonsensical moduli. Solves
+  picoCTF 2022 `sumoprimes` in 0.25s at rank #0 (`RSA known p+q`).
+- **Faster Pollard p-1 & incremental DLP (`autocrypt/solvers.py`,
+  `autocrypt/solvers_more.py`)**: cached prime-power exponent lists, replaced
+  composite `j=2..B` loops with checkpointed prime-power exponentiation,
+  made Williams `p+1` Lucas doubling interruptible via `ctx.expired()`, turned
+  `dlp-composite-smooth` into a single incremental pass, reused the `r-1`
+  factorization in Pohlig-Hellman, and added early exponent verification per
+  prime factor. Cuts `dlp1024` from 24s FAIL to ~6s PASS and `dlp512` to ~1.4s.
+- **Rail-fence trailing-newline fix (`autocrypt/solvers.py`)**: tries
+  trailing-newline-stripped ciphertext alongside raw input and promotes
+  readable prose+leet CTF flags. Solves picoCTF 2022 `rail-fence` at rank #0.
+- **Pure-stdlib PNG decoder fallback (`autocrypt/stego.py`)**: added 8-bit PNG
+  decoding (L, RGB, PLTE, LA, RGBA; all 5 filters) using only `struct` + `zlib`
+  when Pillow is absent. Fixes `lsb_png` with zero external deps (21s FAIL ->
+  1.7s PASS).
+- **Tests (`tests/test_enhancements.py`)**: added regression coverage for all
+  fixes above.
+
 ## 0.11.13 (unreleased) — cleanup: dead imports removed; test robustness
 
 - Removed unreferenced imports across solvers/core/cli/watcher/stego/czroots

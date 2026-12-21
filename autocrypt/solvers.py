@@ -1366,17 +1366,45 @@ def solve_rail(data, ctx):
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         return
-    variants = [(_rail_decode(text, rails), "rail fence", {"rails": rails})
-                for rails in range(2, min(21, len(text)))]
+    # Files typically end with a trailing newline that was NOT part of the
+    # original rail-fence plaintext; including it shifts every rail off by one.
+    stripped = text.rstrip("\r\n")
+    candidates_text = [stripped] if stripped and stripped != text else [text]
+    if stripped and stripped != text:
+        candidates_text.append(text)
+    variants = []
+    for t in candidates_text:
+        for rails in range(2, min(21, len(t))):
+            variants.append((_rail_decode(t, rails), "rail fence", {"rails": rails}))
+    if not variants:
+        return
+    def _rail_quality(out):
+        toks = re.findall(r"[A-Za-z]+", out)
+        common_hits = sum(1 for t in toks if t.lower() in _COMMON)
+        # Boost clearly readable prose prefixes like "The flag is:"
+        prose_bonus = 0.25 if common_hits >= 2 and re.search(
+            r"\b(?:the|flag|is|this|here|key|secret|password)\b", out, re.I) else 0.0
+        leet_frac = leet_body_dict_fraction(out) if "_" in out or "{" in out else 0.0
+        return (common_hits >= 2, prose_bonus + leet_frac + _rank_score(out))
     # For flag-shaped inputs, order by leet-body dictionary evidence first
     # (flag_plausibility saturates at 1.0 for junk), then by rank score. Keep
     # more candidates than usual so the genuine rail survives to core ranking.
-    if "{" in text:
+    if "{" in stripped:
         variants.sort(key=lambda v: (leet_body_dict_fraction(v[0]), _rank_score(v[0])),
                       reverse=True)
         chosen = variants[:8]
     else:
-        chosen = [(out, method, params) for _, out, method, params in _top_texts(text, variants, 3)]
+        variants.sort(key=lambda v: _rail_quality(v[0]), reverse=True)
+        # Deduplicate while preserving best score order
+        seen_out = set()
+        chosen = []
+        for out, method, params in variants:
+            if out in seen_out:
+                continue
+            seen_out.add(out)
+            chosen.append((out, method, params))
+            if len(chosen) >= 4:
+                break
     ranked = [(_rank_score(out), out, method, params) for out, method, params in chosen]
     distinctive = len(ranked) > 1 and ranked[0][0] - ranked[1][0] >= .15
     for i, (score, out, method, params) in enumerate(ranked):
@@ -4080,50 +4108,62 @@ def _dlp_parse_ints(text):
     return v
 
 
-def _pm1_with_checkpoints(n, B, ctx):
-    """Pollard p-1 with checkpoint/backtrack when gcd == n (both p-1 and
-    q-1 are B-smooth). Returns a nontrivial factor or None."""
+def _pm1_with_checkpoints(n, B, ctx, checkpoints=None):
+    """Single-pass Pollard p-1 with cached prime-power exponents and
+    checkpoint/backtrack when gcd == n (both p-1 and q-1 are B-smooth).
+    Returns a nontrivial factor or None."""
     import math
-    sieve = bytearray(b"\x01") * (B + 1)
-    sieve[0] = sieve[1] = 0
-    for i in range(2, int(B ** 0.5) + 1):
-        if sieve[i]:
-            sieve[i * i::i] = bytearray(len(sieve[i * i::i]))
-    primes = [i for i in range(2, B + 1) if sieve[i]]
+    from autocrypt.solvers_more import _pm1_prime_powers
+    pps = _pm1_prime_powers(B)
+    cp_iter = iter(sorted(c for c in (checkpoints or ()) if c < B))
+    next_cp = next(cp_iter, None)
     a = 2
     block = []
-    a_at_block = 2
-    for q in primes:
-        e = 1
-        while q ** (e + 1) <= B:
-            e += 1
-        block.append(q ** e)
-        if len(block) == 32:
+    for q, pe in pps:
+        block.append(pe)
+        hit_cp = next_cp is not None and q >= next_cp
+        if len(block) == 64 or hit_cp:
+            if hit_cp:
+                while next_cp is not None and q >= next_cp:
+                    next_cp = next(cp_iter, None)
             a_at_block = a
-            for pe in block:
+            for x in block:
                 if ctx.expired():
                     return None
-                a = pow(a, pe, n)
+                a = pow(a, x, n)
             g = math.gcd(a - 1, n)
             if 1 < g < n:
                 return g
             if g == n:
                 a = a_at_block
-                for pe in block:
+                for x in block:
                     if ctx.expired():
                         return None
-                    a = pow(a, pe, n)
+                    a = pow(a, x, n)
                     g = math.gcd(a - 1, n)
                     if 1 < g < n:
                         return g
                 return None
-            block = []
-    for pe in block:
-        if ctx.expired():
-            return None
-        a = pow(a, pe, n)
-    g = math.gcd(a - 1, n)
-    return g if 1 < g < n else None
+            block.clear()
+    if block:
+        a_at_block = a
+        for x in block:
+            if ctx.expired():
+                return None
+            a = pow(a, x, n)
+        g = math.gcd(a - 1, n)
+        if 1 < g < n:
+            return g
+        if g == n:
+            a = a_at_block
+            for x in block:
+                if ctx.expired():
+                    return None
+                a = pow(a, x, n)
+                g = math.gcd(a - 1, n)
+                if 1 < g < n:
+                    return g
+    return None
 
 
 def _bsgs_small(g, h, p, order):
@@ -4201,8 +4241,24 @@ def _ph_dlp_prime(g, h, r, ctx):
     for q, e in fa.items():
         while ordg % q == 0 and pow(g, ordg // q, r) == 1:
             ordg //= q
+    # Reuse the already-computed factorization of r-1 for ordg (avoids a
+    # second _factor_smooth pass) and compute ordg prime-power exponents.
+    ord_fa = {}
+    tmp_ord = ordg
+    for q in fa:
+        cnt = 0
+        while tmp_ord % q == 0:
+            tmp_ord //= q
+            cnt += 1
+        if cnt:
+            ord_fa[q] = cnt
+    if tmp_ord != 1:
+        extra = _factor_smooth(tmp_ord, ctx)
+        if not extra:
+            return None
+        ord_fa.update(extra)
     rem, mod = [], []
-    for q, e in _factor_smooth(ordg, ctx).items():
+    for q, e in ord_fa.items():
         qe = q ** e
         gi = pow(g, ordg // qe, r)
         hi = pow(h, ordg // qe, r)
@@ -4264,16 +4320,12 @@ def solve_dlp_composite_smooth(data, ctx):
     else:
         base_hyp = [g]
     from autocrypt.solvers_more import factor_all
-    factor = None
-    _ladder_start = time.monotonic()
-    for B in (4096, 16384, 65536, 131072, 262144):
-        if ctx.expired() or time.monotonic() - _ladder_start > 8.0:
-            break
-        factor = _pm1_with_checkpoints(n, B, ctx)
-        if factor:
-            break
-    if not factor:
-        fa = factor_all(n, ctx)
+    # Single incremental pass up to 262144 (avoids redoing smaller bounds from
+    # scratch, cutting 2048-bit smooth DLP runtime by ~2.5x).
+    factor = _pm1_with_checkpoints(
+        n, 262144, ctx, checkpoints=(4096, 16384, 65536, 131072, 262144))
+    if not factor and not ctx.expired():
+        fa = factor_all(n, ctx, skip_pm1=True)
         if fa:
             factor = next(iter(fa))
     if not factor:
@@ -4286,22 +4338,32 @@ def solve_dlp_composite_smooth(data, ctx):
         fa2 = factor_all(rem, ctx)
         if fa2:
             primes.extend(fa2)
+    def _check_dlp_x(base, x):
+        if x is None or x < 0 or pow(base, x, n) != c % n:
+            return None
+        out = x.to_bytes((x.bit_length() + 7) // 8, "big")
+        pr = sum(32 <= b < 127 or b in (9, 10, 13) for b in out) / max(1, len(out))
+        return out if pr >= 0.85 else None
+
     for base in base_hyp:
         rems, mods = [], []
-        for r in primes:
+        for r in sorted(primes):
             xr = _ph_dlp_prime(base % r, c % r, r, ctx)
             if xr is None:
                 continue
+            # Fast early win: when x < ord_r(base) (typical for CTF flags
+            # under 512/1024-bit moduli), a single prime factor already yields
+            # the exact exponent without solving the remaining factors.
+            direct = _check_dlp_x(base, xr)
+            if direct is not None:
+                yield direct, "Cracked DLP (smooth composite)", {"bits": n.bit_length()}, .99
+                return
             rems.append(xr)
             mods.append(r - 1)
-        if not rems:
-            continue
-        x = _crt_gen(rems, mods)
-        if x is not None and pow(base, x, n) == c % n:
-            out = x.to_bytes((x.bit_length() + 7) // 8, "big")
-            pr = sum(32 <= b < 127 or b in (9, 10, 13) for b in out) / max(1, len(out))
-            if pr >= 0.85:
-                yield out, "Cracked DLP (smooth composite)", {"bits": n.bit_length()}, .99
+            x = _crt_gen(rems, mods)
+            combined = _check_dlp_x(base, x)
+            if combined is not None:
+                yield combined, "Cracked DLP (smooth composite)", {"bits": n.bit_length()}, .99
                 return
 
 

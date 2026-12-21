@@ -944,7 +944,11 @@ def search(data: bytes, ctx: Context, top: int = 5, max_depth: int = 6) -> Searc
                         r"(?m)^\s*dlp_secret\s*=\s*1\s*$",
                         fp.get("_text", "")) and not ctx.expired():
                     ctx.deadline = min(prev_deadline, time.monotonic() + 45.0 * ctx.speed)
-                elif item.name == "RSA" and re.search(
+                elif item.name == "dlp-composite-smooth" and not ctx.expired():
+                    # Smooth-composite 1024/2048-bit DLP takes ~5-8s for p-1 +
+                    # Pohlig-Hellman; still strictly bounded by prev_deadline.
+                    ctx.deadline = min(prev_deadline, time.monotonic() + 20.0 * ctx.speed)
+                elif item.name in ("RSA", "RSA-extra") and re.search(
                         r"\b(?:n|modulus)\s*[:=]\s*(0x[0-9a-f]+|\d+)",
                         fp.get("_text", "")) and not ctx.expired():
                     # Factoring 96-300-bit semiprimes is deterministic work
@@ -953,45 +957,41 @@ def search(data: bytes, ctx: Context, top: int = 5, max_depth: int = 6) -> Searc
                     ctx.deadline = min(prev_deadline, time.monotonic() + 30.0 * ctx.speed)
                 else:
                     ctx.deadline = min(prev_deadline, time.monotonic() + 4.0 * ctx.speed)
-                try:
-                    if precomp is not None and item.name in precomp:
-                        # Wait for this worker only within the remaining global
-                        # budget; if it is not done by then, treat that as a
-                        # normal budget cutoff rather than blocking the whole
-                        # search on one slow high-priority solver.
-                        _rem = max(0.0, prev_deadline - time.monotonic())
-                        try:
-                            _n, presolved, err = precomp[item.name].result(timeout=_rem)
-                        except concurrent.futures.TimeoutError:
-                            _n, presolved, err = None, [], None
-                            ctx.failures.append(
-                                f"{item.name}: not finished before budget")
-                        if err:
-                            ctx.failures.append(f"{item.name}: {err}")
-                        yielded = iter(presolved)
+                _slice_end = ctx.deadline
+                if precomp is not None and item.name in precomp:
+                    # Wait for this worker only within the remaining global
+                    # budget; if it is not done by then, treat that as a
+                    # normal budget cutoff rather than blocking the whole
+                    # search on one slow high-priority solver.
+                    _rem = max(0.0, prev_deadline - time.monotonic())
+                    try:
+                        _n, presolved, err = precomp[item.name].result(timeout=_rem)
+                    except concurrent.futures.TimeoutError:
+                        _n, presolved, err = None, [], None
+                        ctx.failures.append(
+                            f"{item.name}: not finished before budget")
+                    if err:
+                        ctx.failures.append(f"{item.name}: {err}")
+                    yielded = iter(presolved)
+                else:
+                    _gen = item.solve(blob, ctx)
+                    if _budget is not None:
+                        # Match the pool worker's 128-yield cap so -j1 and
+                        # -j4 produce identical per-solver candidate sets.
+                        def _capped(it, limit=128):
+                            for _i, _x in enumerate(it):
+                                if _i >= limit:
+                                    break
+                                yield _x
+                        yielded = _capped(_gen)
                     else:
-                        _gen = item.solve(blob, ctx)
-                        if _budget is not None:
-                            # Match the pool worker's 128-yield cap so -j1 and
-                            # -j4 produce identical per-solver candidate sets.
-                            def _capped(it, limit=128):
-                                for _i, _x in enumerate(it):
-                                    if _i >= limit:
-                                        break
-                                    yield _x
-                            yielded = _capped(_gen)
-                        else:
-                            yielded = _gen
-                finally:
-                    ctx.deadline = prev_deadline
-                    ctx.solver_times[item.name] = (
-                        ctx.solver_times.get(item.name, 0.0) + time.monotonic() - _item_start)
-                # Adaptive per-solver slice: if a solver is STILL making
-                # progress (produced a candidate) near the end of its slice
-                # and the global deadline has room, extend it ONCE by up to
-                # 2x. This keeps deterministic enumeration work from being
-                # cut short just because the machine is momentarily busy.
-                _slice_end = time.monotonic() + 4.0 * ctx.speed
+                        yielded = _gen
+                # Adaptive per-solver slice: keep ctx.deadline set to the
+                # per-solver slice for the ENTIRE generator iteration so slow
+                # solvers cannot overrun their slice, and record true elapsed
+                # execution time in the outer finally block. If a solver is
+                # STILL making progress (produced a candidate) near the end of
+                # its slice and the global deadline has room, extend it ONCE.
                 _extended = False
                 _n_yields = 0
                 for plain, method, params, claimed_score in yielded:
@@ -1605,6 +1605,9 @@ def search(data: bytes, ctx: Context, top: int = 5, max_depth: int = 6) -> Searc
                 # A malformed input for one solver must not take down the run.
                 continue
             finally:
+                ctx.deadline = prev_deadline
+                ctx.solver_times[item.name] = (
+                    ctx.solver_times.get(item.name, 0.0) + time.monotonic() - _item_start)
                 if ctx.progress_callback:
                     try:
                         ctx.progress_callback("")

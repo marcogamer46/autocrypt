@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import io
 import re
+import struct
+import zlib
 
 from autocrypt.core import solver
 from autocrypt.scoring import assess
@@ -165,26 +167,144 @@ _channel_combos = (
 )
 
 
+def _paeth_predictor(a, b, c):
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def _decode_png_rgb(data):
+    """Pure-stdlib 8-bit PNG -> list of (R, G, B) pixel tuples.
+
+    Supports color types 0 (L), 2 (RGB), 3 (indexed PLTE), 4 (LA), and 6 (RGBA)
+    across all 5 PNG scanline filters (None, Sub, Up, Average, Paeth) so LSB
+    steganography works even when Pillow/numpy are not installed.
+    """
+    if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    pos = 8
+    width = height = bit_depth = color_type = interlace = None
+    palette = None
+    idat_parts = []
+    while pos + 8 <= len(data):
+        length = struct.unpack(">I", data[pos:pos + 4])[0]
+        ctype = data[pos + 4:pos + 8]
+        chunk_end = pos + 8 + length
+        if chunk_end > len(data):
+            return None
+        chunk = data[pos + 8:chunk_end]
+        pos = chunk_end + 4  # skip CRC
+        if ctype == b"IHDR" and length >= 13:
+            width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack(
+                ">IIBBBBB", chunk[:13])
+            if comp != 0 or filt != 0 or interlace != 0 or bit_depth != 8:
+                return None
+            if width <= 0 or height <= 0 or width * height > 16_000_000:
+                return None
+        elif ctype == b"PLTE":
+            palette = [(chunk[i], chunk[i + 1], chunk[i + 2])
+                       for i in range(0, len(chunk) - 2, 3)]
+        elif ctype == b"IDAT":
+            idat_parts.append(chunk)
+        elif ctype == b"IEND":
+            break
+    if width is None or not idat_parts:
+        return None
+    bpp_map = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+    bpp = bpp_map.get(color_type)
+    if bpp is None:
+        return None
+    stride = width * bpp
+    expected = height * (1 + stride)
+    if expected > 64_000_000:
+        return None
+    try:
+        dec = zlib.decompressobj()
+        raw = dec.decompress(b"".join(idat_parts), expected + 1)
+    except zlib.error:
+        return None
+    if len(raw) < expected:
+        return None
+    rows = []
+    prev = bytearray(stride)
+    off = 0
+    for _ in range(height):
+        ftype = raw[off]
+        off += 1
+        cur = bytearray(raw[off:off + stride])
+        off += stride
+        if ftype == 1:  # Sub
+            for i in range(bpp, stride):
+                cur[i] = (cur[i] + cur[i - bpp]) & 0xFF
+        elif ftype == 2:  # Up
+            for i in range(stride):
+                cur[i] = (cur[i] + prev[i]) & 0xFF
+        elif ftype == 3:  # Average
+            for i in range(stride):
+                left = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (cur[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:  # Paeth
+            for i in range(stride):
+                left = cur[i - bpp] if i >= bpp else 0
+                up_left = prev[i - bpp] if i >= bpp else 0
+                cur[i] = (cur[i] + _paeth_predictor(left, prev[i], up_left)) & 0xFF
+        elif ftype != 0:
+            return None
+        rows.append(cur)
+        prev = cur
+    pixels = []
+    if color_type == 2:  # RGB
+        for row in rows:
+            for i in range(0, stride, 3):
+                pixels.append((row[i], row[i + 1], row[i + 2]))
+    elif color_type == 6:  # RGBA
+        for row in rows:
+            for i in range(0, stride, 4):
+                pixels.append((row[i], row[i + 1], row[i + 2]))
+    elif color_type == 0:  # Grayscale
+        for row in rows:
+            for v in row:
+                pixels.append((v, v, v))
+    elif color_type == 4:  # Grayscale+Alpha
+        for row in rows:
+            for i in range(0, stride, 2):
+                v = row[i]
+                pixels.append((v, v, v))
+    elif color_type == 3:  # Indexed PLTE
+        if not palette:
+            return None
+        plen = len(palette)
+        for row in rows:
+            for idx in row:
+                pixels.append(palette[idx] if idx < plen else (0, 0, 0))
+    return pixels
+
+
 @solver("lsb-steganography", lambda fp: .5 if fp.get("filetype") == "PNG image" else 0.0)
 def solve_lsb(data, ctx):
-    if Image is None:
-        return
-    try:
-        im = Image.open(io.BytesIO(data)).convert("RGB")
-    except Exception:
-        return
     arr = None
     pixels = None
-    if _np is not None:
+    if Image is not None:
         try:
-            arr = _np.array(im)
+            im = Image.open(io.BytesIO(data)).convert("RGB")
+            if _np is not None:
+                try:
+                    arr = _np.array(im)
+                except Exception:
+                    arr = None
+            if arr is None:
+                pixels = list(im.getdata())
         except Exception:
             arr = None
-    if arr is None:
-        try:
-            pixels = list(im.getdata())
-        except Exception:
-            return
+            pixels = None
+    if arr is None and not pixels:
+        pixels = _decode_png_rgb(data)
     if arr is None and not pixels:
         return
     best = None

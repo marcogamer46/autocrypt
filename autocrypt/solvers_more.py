@@ -13,10 +13,52 @@ def _txt(d):
         return ""
 
 
+_BIGINT_FIELDS = frozenset({
+    "n", "modulus", "c", "ct", "enc", "ciphertext", "cyphertext", "cypher",
+    "cipher", "encrypted", "message", "msg", "p", "q", "d", "dp", "dq",
+    "phi", "p_plus_q", "pplusq", "sum_pq", "pq_sum", "s", "x", "y", "h", "a", "b",
+})
+_EXP_FIELDS = frozenset({"e", "exponent"})
+
 def _vals(data, ctx):
     v = {}
-    for k, x in re.findall(r"\b([A-Za-z_]\w*)\s*[:=]\s*(-?0x[0-9a-fA-F]+|-?\d+)", _txt(data)):
-        v.setdefault(k.lower(), int(x, 0))
+    raw_pairs = re.findall(
+        r"\b([A-Za-z_]\w*)\s*[:=]\s*(-?0[xX][0-9a-fA-F_]+|-?[0-9a-fA-F_]+)(?![A-Za-z0-9_])",
+        _txt(data),
+    )
+    # Detect whether unprefixed values in this block are hexadecimal (e.g. picoCTF
+    # sumoprimes prints `x = 1429cf...`, `n = 64fc90...`, `c = 56ed81...`).
+    hex_mode = False
+    for k, raw in raw_pairs:
+        kl = k.lower()
+        clean = raw.lstrip("-").replace("_", "")
+        if clean.lower().startswith("0x") or not clean:
+            continue
+        if kl in _BIGINT_FIELDS and re.search(r"[a-fA-F]", clean) and (
+                re.search(r"[0-9]", clean) or len(clean) >= 16):
+            hex_mode = True
+            break
+    for k, raw in raw_pairs:
+        kl = k.lower()
+        neg = raw.startswith("-")
+        clean = raw.lstrip("-").replace("_", "")
+        if not clean:
+            continue
+        try:
+            if clean.lower().startswith("0x"):
+                val = int(clean, 16)
+            elif re.search(r"[a-fA-F]", clean):
+                # Avoid misreading short alphabetic words like `mode = cafe` as hex
+                if not re.search(r"[0-9]", clean) and len(clean) < 16:
+                    continue
+                val = int(clean, 16)
+            elif hex_mode and kl in _BIGINT_FIELDS and kl not in _EXP_FIELDS and len(clean) >= 16:
+                val = int(clean, 16)
+            else:
+                val = int(clean, 10)
+            v.setdefault(kl, -val if neg else val)
+        except ValueError:
+            continue
     for k, x in (ctx.rsa_params or {}).items():
         try:
             v.setdefault(k.lower(), int(x, 0) if isinstance(x, str) else int(x))
@@ -226,48 +268,74 @@ def _ecm(n, ctx, B1=50000, max_curves=12):
     return None
 
 
-def _pm1(n, B=200_000):
-    """Pollard's p-1; returns a nontrivial factor of n or None.
+_PM1_PP_CACHE = {}
 
-    The classic loop a <- a^j mod n for j=2..B yields a = 2^(B!).  If BOTH
-    prime factors p,q satisfy p-1 | B! and q-1 | B!, the final gcd(a-1, n)
-    collapses to the trivial n and no factor is found.
+def _pm1_prime_powers(B):
+    if B in _PM1_PP_CACHE:
+        return _PM1_PP_CACHE[B]
+    sieve = bytearray(b"\x01") * (B + 1)
+    sieve[0] = sieve[1] = 0
+    for i in range(2, int(B ** 0.5) + 1):
+        if sieve[i]:
+            sieve[i * i::i] = bytearray(len(sieve[i * i::i]))
+    pps = []
+    for q in range(2, B + 1):
+        if sieve[q]:
+            pe = q
+            while pe * q <= B:
+                pe *= q
+            pps.append((q, pe))
+    _PM1_PP_CACHE[B] = pps
+    return pps
 
-    gcd(a-1, n) is nonzero from the first bound that reaches the smoother of
-    the two factors (monotonic), so when the full bound degenerates to n we
-    binary-search the smallest bound with a nonzero gcd: at that bound exactly
-    one factor is smooth, giving a proper divisor.
+def _pm1(n, B=200_000, ctx=None):
+    """Pollard's p-1 using prime-power exponentiation with block backtracking.
+
+    Skips composite exponents (much faster than looping j=2..B) and respects
+    ``ctx.expired()`` when a context is provided.
     """
     if n % 2 == 0:
         return 2
-
-    def _gcd_at(b):
-        a = 2
-        g = 0
-        for j in range(2, b + 1):
-            a = pow(a, j, n)
-            if j % 1000 == 0:
+    pps = _pm1_prime_powers(B)
+    a = 2
+    block = []
+    for _, pe in pps:
+        block.append(pe)
+        if len(block) == 64:
+            if ctx is not None and ctx.expired():
+                return None
+            a_saved = a
+            for x in block:
+                a = pow(a, x, n)
+            g = math.gcd(a - 1, n)
+            if 1 < g < n:
+                return g
+            if g == n:
+                a = a_saved
+                for x in block:
+                    a = pow(a, x, n)
+                    g = math.gcd(a - 1, n)
+                    if 1 < g < n:
+                        return g
+                return None
+            block.clear()
+    if block:
+        if ctx is not None and ctx.expired():
+            return None
+        a_saved = a
+        for x in block:
+            a = pow(a, x, n)
+        g = math.gcd(a - 1, n)
+        if 1 < g < n:
+            return g
+        if g == n:
+            a = a_saved
+            for x in block:
+                a = pow(a, x, n)
                 g = math.gcd(a - 1, n)
                 if 1 < g < n:
-                    return g, True
-        g = math.gcd(a - 1, n)
-        return g, (1 < g < n)
-
-    g, found = _gcd_at(B)
-    if found:
-        return g
-    if g == 1:
-        return None
-    # g == n: both factors smooth at B -> binary-search first nonzero bound.
-    lo, hi = 2, B
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if _gcd_at(mid)[0] != 1:
-            hi = mid
-        else:
-            lo = mid + 1
-    g2, _ = _gcd_at(lo)
-    return g2 if 1 < g2 < n else None
+                    return g
+    return None
 
 
 _PP1_M = {}
@@ -292,10 +360,13 @@ def _pp1_moment(B=200_000):
     return M
 
 
-def _v_mod(P, M, n):
+def _v_mod(P, M, n, ctx=None):
     """Lucas V_M(P,1) mod n by fast doubling of the pair (V_k, V_{k+1})."""
     vk, vk1 = 2 % n, P % n
-    for bit in bin(M)[2:]:
+    bits = bin(M)[2:]
+    for idx, bit in enumerate(bits):
+        if ctx is not None and (idx & 2047) == 0 and ctx.expired():
+            return None
         vk, vk1 = (vk * vk - 2) % n, (vk * vk1 - P) % n
         if bit == "1":
             vk, vk1 = vk1, (P * vk1 - vk) % n
@@ -317,7 +388,10 @@ def _pp1(n, ctx):
         M = _pp1_moment(B)
         first_g = 0
         for P in (2, 3, 5, 7, 11, 13, 17, 19):
-            g = math.gcd(_v_mod(P, M, n) - 2, n)
+            v_val = _v_mod(P, M, n, ctx)
+            if v_val is None:
+                return None
+            g = math.gcd(v_val - 2, n)
             if 1 < g < n:
                 return g
             if P == 2:
@@ -329,7 +403,7 @@ def _pp1(n, ctx):
     return None
 
 
-def factor_all(n, ctx):
+def factor_all(n, ctx, skip_pm1=False):
     """Full factorisation {prime: exp}: trial division, p-1, p+1, rho, optional sympy ECM."""
     f, todo = {}, [n]
     for p in range(2, 100_000):
@@ -339,6 +413,8 @@ def factor_all(n, ctx):
                 n //= p
     todo = [n] if n > 1 else []
     while todo:
+        if ctx is not None and ctx.expired():
+            return None
         x = todo.pop()
         if x == 1:
             continue
@@ -347,7 +423,12 @@ def factor_all(n, ctx):
             continue
         r = math.isqrt(x)
         if x.bit_length() <= 480:
-            d = r if r * r == x else (_pm1(x) or _pp1(x, ctx) or _rho(x, ctx) or _ecm(x, ctx))
+            d = r if r * r == x else (
+                (None if skip_pm1 else _pm1(x, ctx=ctx))
+                or _pp1(x, ctx)
+                or _rho(x, ctx)
+                or _ecm(x, ctx)
+            )
         else:
             # Large moduli: p-1/p+1/rho/ECM normally cannot finish inside a
             # per-solver budget, BUT when a factor's p-1 is B-smooth (smooth-
@@ -355,7 +436,7 @@ def factor_all(n, ctx):
             # p-1 run with B=2^17 is cheap (cost scales with B, not modulus
             # size). Try it before giving up on generic large semiprimes.
             d = r if r * r == x else None
-            if not d:
+            if not d and not skip_pm1:
                 try:
                     from autocrypt.solvers import _pm1_with_checkpoints
                     d = _pm1_with_checkpoints(x, 131_072, ctx)
@@ -396,6 +477,8 @@ def solve_rsa_extra(data, ctx):
     if not n and p and q:
         n = p * q
     if not n or n < 2:
+        return
+    if n.bit_length() < 16 and not (ctx.rsa_params and "n" in {k.lower() for k in ctx.rsa_params}):
         return
     seen = set()
 
