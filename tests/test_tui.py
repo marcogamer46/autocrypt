@@ -1,4 +1,4 @@
-"""Tests for autocrypt's user-friendly stdlib TUI (autocrypt/tui.py)."""
+"""Tests for autocrypt's Claude Code-style interactive TUI (autocrypt/tui.py)."""
 from __future__ import annotations
 
 import fcntl
@@ -20,91 +20,108 @@ import autocrypt.ui as ui
 
 
 def _sample_state() -> tui.TUIState:
-    settings = {
-        "flag_format": r"\w{1,40}\{.*?\}",
-        "flag_format_explicit": False,
-        "timeout": 20.0,
-        "top": 10,
-        "known_plaintext": "",
-        "wordlist": "",
-        "key": "",
-        "profile": "flag",
-        "node_budget": None,
-        "smartblob_identifier": True,
-    }
-    st = tui.TUIState(settings=settings, catalog=tui._solver_catalog())
-    st.solve_fp = {
-        "length": 44, "entropy": 3.52, "charset": "hex", "ic": 0.112,
-        "hypotheses": [("hex", 0.92), ("base64", 0.85)],
-    }
-    st.solve_results = [
-        {"chain": "hex -> caesar(shift=13)", "confidence": 0.98, "is_flag": True,
-         "plaintext": "The flag is: academy{tui_verified_ok}", "_reason": "flag shape"},
-        {"chain": "hex", "confidence": 0.61, "is_flag": False,
-         "plaintext": "partial decode sample", "_reason": "readable text"},
-    ]
-    st.solve_status = "FOUND"
-    st.solve_elapsed = 0.42
-    st.solve_started = time.monotonic() - 1.5
-    st.solve_active = "rail-fence"
-    st.history = [{
-        "time": "12:00", "label": "pasted message",
-        "preview": "The flag is: academy{tui_verified_ok}",
-        "summary": "[FLAG] The flag is: academy{tui_verified_ok}",
-        "count": 2, "is_flag": True, "elapsed": 0.42,
-        "data": b"abc", "params": "", "notes": [],
-        "fp": st.solve_fp, "results": st.solve_results,
-        "status": "FOUND", "ctx": None,
-    }]
+    st = tui.TUIState(
+        settings={
+            "flag_format": r"\w{1,40}\{.*?\}",
+            "flag_format_explicit": False,
+            "timeout": 20.0,
+            "top": 10,
+            "known_plaintext": "",
+            "wordlist": "",
+            "key": "",
+            "profile": "flag",
+            "node_budget": None,
+            "smartblob_identifier": True,
+        },
+        entries=[
+            tui.Entry(kind="welcome"),
+            tui.Entry(kind="user", text="61636164656d797b636c617564655f7374796c657d"),
+            tui.Entry(
+                kind="result",
+                results=[
+                    {"chain": "hex", "confidence": 0.99, "is_flag": True,
+                     "plaintext": "academy{claude_style}", "_reason": "flag shape"},
+                    {"chain": "base64", "confidence": 0.62, "is_flag": False,
+                     "plaintext": "other candidate", "_reason": "readable"},
+                ],
+                elapsed=0.21, status="FOUND",
+                fp={"length": 42, "entropy": 3.4, "charset": "hex"},
+            ),
+            tui.Entry(kind="help"),
+        ],
+        catalog=tui._solver_catalog(),
+    )
+    st.entries.append(tui.Entry(kind="ciphers", ciphers=st.catalog[:15], query=""))
     return st
 
 
-def test_all_views_and_modals_exact_dimensions():
+def test_exact_dimensions_all_states():
     st = _sample_state()
-    views = ("home", "solving", "results", "settings", "solvers", "history")
-    modals = [
-        None,
-        tui.InputModal("paste", "Decode a message", "Paste text below.", "hello", multiline=True, submit_label="Decode"),
-        tui.InputModal("file", "Open a file", "Type a path.", "fixtures/", suggestions=["a.txt", "b.txt"], submit_label="Open"),
-    ]
     for color in (True, False):
         ui.COLOR_ENABLED = color
         try:
             for (w, h) in ((60, 20), (80, 24), (110, 32)):
-                for view in views:
-                    for modal in modals:
-                        if modal is not None and view != "home":
-                            continue
-                        st.view = view
-                        st.modal = modal
-                        st.show_hex = (view == "results" and w == 110)
-                        st.show_details = (view == "results" and w == 80)
-                        frame = tui.render_frame(st, w, h)
-                        assert frame.startswith(tui.HOME_POS)
-                        rows = frame[len(tui.HOME_POS):].split("\n")
-                        assert len(rows) == h, f"{view} {w}x{h} rows={len(rows)}"
-                        for idx, row in enumerate(rows):
-                            assert row.endswith(tui.CLR_EOL)
-                            content = row[:-len(tui.CLR_EOL)]
-                            vl = ui._vis_len(content)
-                            assert vl == w, f"{view} modal={bool(modal)} {w}x{h} color={color} r{idx}: {vl}!={w}: {content!r}"
-                            if not color:
-                                assert "\x1b[" not in content, f"ANSI leak: {content!r}"
+                for buf, solving, details, hx in (
+                    ("", False, False, False),
+                    ("/", False, True, False),
+                    ("/c", False, False, True),
+                    ("", True, False, False),
+                ):
+                    st.buf = buf
+                    st.cursor = len(buf)
+                    st.solving = solving
+                    st.solve_started = time.monotonic() - 1.2
+                    st.solve_active = "base64"
+                    st.entries[2].show_details = details
+                    st.entries[2].show_hex = hx
+                    frame = tui.render_frame(st, w, h)
+                    assert frame.startswith(tui.HOME_POS)
+                    rows = frame[len(tui.HOME_POS):].split("\n")
+                    assert len(rows) == h, f"{w}x{h} rows={len(rows)}"
+                    for idx, row in enumerate(rows):
+                        assert row.endswith(tui.CLR_EOL)
+                        content = row[:-len(tui.CLR_EOL)]
+                        vl = ui._vis_len(content)
+                        assert vl == w, f"{w}x{h} color={color} buf={buf!r} r{idx}: {vl}!={w}: {content!r}"
+                        if not color:
+                            assert "\x1b[" not in content, f"ANSI leak: {content!r}"
         finally:
             ui.COLOR_ENABLED = None
-    print("PASS  test_all_views_and_modals_exact_dimensions")
+    print("PASS  test_exact_dimensions_all_states")
 
 
-def test_mouse_and_cycles():
+def test_click_hitboxes_and_palette():
+    st = _sample_state()
+    st.entries = st.entries[:3]
+    st.buf = "/"
+    st.cursor = 1
+    tui.render_frame(st, 96, 28)
+    actions = [h[3] for h in st.hitboxes]
+    assert ("copy", 2) in actions
+    assert ("again", 2) in actions
+    assert ("details", 2) in actions
+    assert ("hex", 2) in actions
+    assert ("cycle_timeout",) in actions
+    assert ("cycle_profile",) in actions
+    assert ("run_slash", "/demo") in actions
+
+    # Clicking details hitbox toggles details!
+    det_box = [h for h in st.hitboxes if h[3] == ("details", 2)][0]
+    assert not st.entries[2].show_details
+    tui._handle_click(None, st, det_box[1] + 1, det_box[0])
+    assert st.entries[2].show_details
+
+    # Clicking timeout pill cycles 20s -> 30s
+    t_box = [h for h in st.hitboxes if h[3] == ("cycle_timeout",)][0]
+    tui._handle_click(None, st, t_box[1], t_box[0])
+    assert st.settings["timeout"] == 30.0
     assert tui._parse_sgr_mouse(b"[<0;12;5M") == ("CLICK", 11, 4)
-    assert tui._parse_sgr_mouse(b"[<64;10;10M") == "UP"
-    assert tui._parse_sgr_mouse(b"[<65;10;10M") == "DOWN"
-    assert tui._cycle("flag", tui.PROFILES, 1) == "token"
-    assert tui._cycle(20.0, tui.TIMEOUT_PRESETS, 1) == 30.0
-    print("PASS  test_mouse_and_cycles")
+    assert tui._parse_sgr_mouse(b"[<64;1;1M") == "WHEEL_UP"
+    assert tui._parse_sgr_mouse(b"[<65;1;1M") == "WHEEL_DOWN"
+    print("PASS  test_click_hitboxes_and_palette")
 
 
-def test_real_pty_inline_paste_and_solve():
+def test_real_pty_slash_and_paste():
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 100, 0, 0))
     env = dict(os.environ)
@@ -133,18 +150,14 @@ def test_real_pty_inline_paste_and_solve():
 
     try:
         drain(0.5)
-        # Press '1' to open inline modal, bracketed-paste hex flag, press Enter to decode!
-        os.write(master, b"1")
+        # Open slash palette, run /demo, then paste hex flag directly, then /exit
+        os.write(master, b"/demo\r")
+        drain(2.0)
+        os.write(master, b"\x1b[200~61636164656d797b636c617564655f636f64655f75697d\x1b[201~")
         drain(0.25)
-        os.write(master, b"\x1b[200~61636164656d797b667269656e646c795f7475697d\x1b[201~")
-        drain(0.3)
         os.write(master, b"\r")
         drain(2.0)
-        os.write(master, b"d")
-        drain(0.2)
-        os.write(master, b"\x1b")
-        drain(0.2)
-        os.write(master, b"q")
+        os.write(master, b"/exit\r")
         proc.wait(timeout=5)
         drain(0.2)
     finally:
@@ -155,17 +168,17 @@ def test_real_pty_inline_paste_and_solve():
 
     out = b"".join(chunks).decode("utf-8", "replace")
     assert proc.returncode == 0, f"exit code {proc.returncode}"
-    # Entered alt screen ONCE and exited ONCE (no jarring flashes!)
-    assert out.count(tui.ENTER_ALT) == 1, f"expected 1 alt-enter, got {out.count(tui.ENTER_ALT)}"
-    assert out.count(tui.EXIT_ALT) == 1, f"expected 1 alt-exit, got {out.count(tui.EXIT_ALT)}"
-    assert "Decode a message" in out
-    assert "academy{friendly_tui}" in out, "decoded flag missing from TUI output"
-    assert "Answer found!" in out
-    print("PASS  test_real_pty_inline_paste_and_solve")
+    assert out.count(tui.ENTER_ALT) == 1
+    assert out.count(tui.EXIT_ALT) == 1
+    assert "AutoCrypt" in out
+    assert "academy{friendly_mode_ok}" in out, "demo result missing"
+    assert "academy{claude_code_ui}" in out, "pasted hex result missing"
+    assert "Solved!" in out
+    print("PASS  test_real_pty_slash_and_paste")
 
 
 if __name__ == "__main__":
-    test_all_views_and_modals_exact_dimensions()
-    test_mouse_and_cycles()
-    test_real_pty_inline_paste_and_solve()
-    print("FRIENDLY TUI: ALL OK")
+    test_exact_dimensions_all_states()
+    test_click_hitboxes_and_palette()
+    test_real_pty_slash_and_paste()
+    print("CLAUDE CODE TUI: ALL OK")
