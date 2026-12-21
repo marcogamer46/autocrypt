@@ -314,6 +314,11 @@ def build_parser():
                    help="JSONL log of undecoded inputs (default: failures.jsonl); also read by --replay")
     p.add_argument("--replay", action="store_true",
                    help="rerun every logged failure and report which now decode")
+    _ui_grp = p.add_mutually_exclusive_group()
+    _ui_grp.add_argument("--tui", action="store_true",
+                         help="launch the full-screen interactive terminal UI")
+    _ui_grp.add_argument("--classic", action="store_true",
+                         help="launch the classic line-prompt interactive menu")
     p.add_argument("--no-color", action="store_true", help="disable terminal colors")
     p.add_argument("--update", "-update", action="store_true",
                    help="self-update: pull latest code from the git repo this install was made from and reinstall into the active virtualenv")
@@ -412,6 +417,9 @@ def main(argv=None):
     if args.no_color:
         import autocrypt.ui as ui
         ui.COLOR_ENABLED = False
+    if args.tui or args.classic:
+        from autocrypt.ui import interactive
+        return interactive(force_tui=bool(args.tui))
     if args.replay:
         # --replay: rerun every logged failure and report which now decode.
         import autocrypt.ui as ui

@@ -886,7 +886,18 @@ def _status_line(settings):
     ]
     return paint("  " + sep.join(parts), "dim")
 
-def interactive():
+def interactive(force_tui=None):
+    use_tui = force_tui
+    if use_tui is None:
+        use_tui = (
+            os.environ.get("AUTOCRYPT_CLASSIC_UI") != "1"
+            and os.environ.get("TERM", "").lower() != "dumb"
+            and bool(getattr(sys.stdin, "isatty", lambda: False)())
+            and bool(getattr(sys.stdout, "isatty", lambda: False)())
+        )
+    if use_tui:
+        from autocrypt.tui import run_tui
+        return run_tui()
     if os.name == "nt":
         try:
             os.system("")
