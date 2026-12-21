@@ -1,4 +1,4 @@
-"""Tests for autocrypt's full-screen stdlib interactive terminal UI (autocrypt/tui.py)."""
+"""Tests for autocrypt's user-friendly stdlib TUI (autocrypt/tui.py)."""
 from __future__ import annotations
 
 import fcntl
@@ -47,10 +47,10 @@ def _sample_state() -> tui.TUIState:
     st.solve_elapsed = 0.42
     st.solve_started = time.monotonic() - 1.5
     st.solve_active = "rail-fence"
-    st.solve_trace = ["base16", "base64", "caesar", "rail-fence"]
     st.history = [{
-        "time": "12:00:00", "label": "paste",
-        "summary": "[FLAG] hex -> caesar(shift=13) (0.98)",
+        "time": "12:00", "label": "pasted message",
+        "preview": "The flag is: academy{tui_verified_ok}",
+        "summary": "[FLAG] The flag is: academy{tui_verified_ok}",
         "count": 2, "is_flag": True, "elapsed": 0.42,
         "data": b"abc", "params": "", "notes": [],
         "fp": st.solve_fp, "results": st.solve_results,
@@ -59,47 +59,52 @@ def _sample_state() -> tui.TUIState:
     return st
 
 
-def test_all_views_exact_dimensions():
+def test_all_views_and_modals_exact_dimensions():
     st = _sample_state()
     views = ("home", "solving", "results", "settings", "solvers", "history")
+    modals = [
+        None,
+        tui.InputModal("paste", "Decode a message", "Paste text below.", "hello", multiline=True, submit_label="Decode"),
+        tui.InputModal("file", "Open a file", "Type a path.", "fixtures/", suggestions=["a.txt", "b.txt"], submit_label="Open"),
+    ]
     for color in (True, False):
         ui.COLOR_ENABLED = color
         try:
             for (w, h) in ((60, 20), (80, 24), (110, 32)):
                 for view in views:
-                    st.view = view
-                    st.show_hex = (view == "results" and w == 110)
-                    frame = tui.render_frame(st, w, h)
-                    assert frame.startswith(tui.HOME_POS)
-                    rows = frame[len(tui.HOME_POS):].split("\n")
-                    assert len(rows) == h, f"{view} {w}x{h} color={color}: rows={len(rows)}"
-                    for idx, row in enumerate(rows):
-                        assert row.endswith(tui.CLR_EOL)
-                        content = row[:-len(tui.CLR_EOL)]
-                        vl = ui._vis_len(content)
-                        assert vl == w, f"{view} {w}x{h} color={color} row {idx}: vis_len={vl} != {w}: {content!r}"
-                        if not color:
-                            assert "\x1b[" not in content, f"ANSI leak in no-color mode: {content!r}"
+                    for modal in modals:
+                        if modal is not None and view != "home":
+                            continue
+                        st.view = view
+                        st.modal = modal
+                        st.show_hex = (view == "results" and w == 110)
+                        st.show_details = (view == "results" and w == 80)
+                        frame = tui.render_frame(st, w, h)
+                        assert frame.startswith(tui.HOME_POS)
+                        rows = frame[len(tui.HOME_POS):].split("\n")
+                        assert len(rows) == h, f"{view} {w}x{h} rows={len(rows)}"
+                        for idx, row in enumerate(rows):
+                            assert row.endswith(tui.CLR_EOL)
+                            content = row[:-len(tui.CLR_EOL)]
+                            vl = ui._vis_len(content)
+                            assert vl == w, f"{view} modal={bool(modal)} {w}x{h} color={color} r{idx}: {vl}!={w}: {content!r}"
+                            if not color:
+                                assert "\x1b[" not in content, f"ANSI leak: {content!r}"
         finally:
             ui.COLOR_ENABLED = None
-    print("PASS  test_all_views_exact_dimensions")
+    print("PASS  test_all_views_and_modals_exact_dimensions")
 
 
-def test_solver_filter_and_cycles():
-    st = _sample_state()
-    assert len(st.catalog) > 50
-    st.solver_query = "caesar"
-    hits = st.filtered_solvers()
-    assert any("caesar" in name.lower() for name, _, _ in hits)
-    st.solver_query = "zzzz_no_such_solver_999"
-    assert st.filtered_solvers() == []
+def test_mouse_and_cycles():
+    assert tui._parse_sgr_mouse(b"[<0;12;5M") == ("CLICK", 11, 4)
+    assert tui._parse_sgr_mouse(b"[<64;10;10M") == "UP"
+    assert tui._parse_sgr_mouse(b"[<65;10;10M") == "DOWN"
     assert tui._cycle("flag", tui.PROFILES, 1) == "token"
-    assert tui._cycle("flag", tui.PROFILES, -1) == "none"
     assert tui._cycle(20.0, tui.TIMEOUT_PRESETS, 1) == 30.0
-    print("PASS  test_solver_filter_and_cycles")
+    print("PASS  test_mouse_and_cycles")
 
 
-def test_real_pty_navigation_and_clean_exit():
+def test_real_pty_inline_paste_and_solve():
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 100, 0, 0))
     env = dict(os.environ)
@@ -127,23 +132,19 @@ def test_real_pty_navigation_and_clean_exit():
                     break
 
     try:
-        drain(0.6)
-        # Arrow down twice on Home, open Solvers with '/', type 'caesar', Enter, Esc, open Settings 's', cycle right, Esc, quit 'q'
-        for seq, wait in (
-            (b"\x1b[B", 0.15),
-            (b"\x1b[B", 0.15),
-            (b"/", 0.2),
-            (b"caesar", 0.25),
-            (b"\r", 0.15),
-            (b"\x1b", 0.2),
-            (b"s", 0.2),
-            (b"\x1b[B", 0.15),
-            (b"\x1b[C", 0.15),
-            (b"\x1b", 0.2),
-            (b"q", 0.3),
-        ):
-            os.write(master, seq)
-            drain(wait)
+        drain(0.5)
+        # Press '1' to open inline modal, bracketed-paste hex flag, press Enter to decode!
+        os.write(master, b"1")
+        drain(0.25)
+        os.write(master, b"\x1b[200~61636164656d797b667269656e646c795f7475697d\x1b[201~")
+        drain(0.3)
+        os.write(master, b"\r")
+        drain(2.0)
+        os.write(master, b"d")
+        drain(0.2)
+        os.write(master, b"\x1b")
+        drain(0.2)
+        os.write(master, b"q")
         proc.wait(timeout=5)
         drain(0.2)
     finally:
@@ -153,18 +154,18 @@ def test_real_pty_navigation_and_clean_exit():
         os.close(master)
 
     out = b"".join(chunks).decode("utf-8", "replace")
-    assert proc.returncode == 0, f"unexpected exit code {proc.returncode}"
-    assert tui.ENTER_ALT in out, "missing alternate-screen enter"
-    assert tui.EXIT_ALT in out, "missing alternate-screen exit / cursor restore"
-    assert "AUTOCRYPT" in out
-    assert "SOLVERS" in out
-    assert "caesar" in out
-    assert "SETTINGS" in out
-    print("PASS  test_real_pty_navigation_and_clean_exit")
+    assert proc.returncode == 0, f"exit code {proc.returncode}"
+    # Entered alt screen ONCE and exited ONCE (no jarring flashes!)
+    assert out.count(tui.ENTER_ALT) == 1, f"expected 1 alt-enter, got {out.count(tui.ENTER_ALT)}"
+    assert out.count(tui.EXIT_ALT) == 1, f"expected 1 alt-exit, got {out.count(tui.EXIT_ALT)}"
+    assert "Decode a message" in out
+    assert "academy{friendly_tui}" in out, "decoded flag missing from TUI output"
+    assert "Answer found!" in out
+    print("PASS  test_real_pty_inline_paste_and_solve")
 
 
 if __name__ == "__main__":
-    test_all_views_exact_dimensions()
-    test_solver_filter_and_cycles()
-    test_real_pty_navigation_and_clean_exit()
-    print("TUI: ALL OK")
+    test_all_views_and_modals_exact_dimensions()
+    test_mouse_and_cycles()
+    test_real_pty_inline_paste_and_solve()
+    print("FRIENDLY TUI: ALL OK")

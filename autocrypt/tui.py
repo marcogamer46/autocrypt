@@ -1,13 +1,16 @@
-"""Full-screen interactive terminal UI (TUI) for autocrypt.
+"""User-friendly full-screen interactive terminal UI (TUI) for autocrypt.
 
-Stdlib-only (no curses/textual dependency): uses raw single-keystroke input
-via termios/tty (POSIX) or msvcrt (Windows), alternate screen buffer,
-flicker-free full-frame rendering, ANSI-safe split panes, and clean restoration
-on exit/Ctrl-C.
+Stdlib-only (zero external dependencies):
+- Inline centered modals (no jarring exit to raw prompts)
+- Bracketed paste support (multi-line Ctrl+V / Cmd+V works smoothly)
+- Mouse click support (SGR 1006) alongside arrow keys & shortcuts
+- Calm, plain-English interface with technical details one keypress away
+- Alternate screen buffer with clean restoration on exit or Ctrl+C
 """
 from __future__ import annotations
 
 import base64
+import glob
 import json
 import os
 import re
@@ -23,48 +26,55 @@ from pathlib import Path
 from ._version import __version__ as VERSION
 from . import ui
 
-ENTER_ALT = "\033[?1049h\033[?25l"
-EXIT_ALT = "\033[?25h\033[?1049l"
+ENTER_ALT = "\033[?1049h\033[?25l\033[?2004h\033[?1000h\033[?1006h"
+EXIT_ALT = "\033[?1006l\033[?1000l\033[?2004l\033[?25h\033[?1049l"
 HOME_POS = "\033[H"
 CLR_EOL = "\033[K"
 
-# Extended keycap colors (gracefully ignored when color is off)
 _REV_CYAN = "\033[1;30;46m"
 _REV_GREEN = "\033[1;30;42m"
-_REV_WHITE = "\033[1;30;47m"
-_SEL_ROW = "\033[48;5;24m\033[97m"
-_TITLE_BG = "\033[48;5;236m"
+_SEL_ROW = "\033[48;5;24m\033[1;97m"
+_BTN_ACTIVE = "\033[1;30;46m"
+_BTN_IDLE = "\033[48;5;238m\033[37m"
 _RESET = "\033[0m"
 
 PROFILES = ("flag", "token", "readable", "none")
+PROFILE_LABELS = {
+    "flag": "Flag or English",
+    "token": "Code / Token",
+    "readable": "Any readable text",
+    "none": "Show everything",
+}
 TIMEOUT_PRESETS = (5.0, 10.0, 20.0, 30.0, 60.0, 120.0)
-TOP_PRESETS = (3, 5, 10, 25, 50, 200)
+TOP_PRESETS = (5, 10, 25, 50, 100)
+
+DEMO_SAMPLE = b"NjE2MzYxNjQ2NTZkNzk3YjY2NzI2OTY1NmU2NDZjNzk1ZjZkNmY2NDY1NWY2ZjZiN2Q="
 
 MENU_ITEMS = [
-    ("paste",   "Paste ciphertext",     "p", "Paste any encoded, classical, XOR, or mystery blob and auto-crack it."),
-    ("file",    "Load file / challenge", "f", "Analyze a ciphertext .txt, PNG/WAV stego file, or challenge .py script."),
-    ("rsa",     "RSA studio (n, e, c)", "r", "Paste labeled RSA parameters (auto-detects hex and decimal values)."),
-    ("smart",   "Smart search mode",    "m", "Deterministic node-budget best-first search across parallel workers."),
-    ("solvers", "Solver browser",       "/", "Search and inspect all registered ciphers, encodings, and math attacks."),
-    ("history", "Session history",      "h", "Browse and reopen results solved during this terminal session."),
-    ("settings","Settings",             "s", "Tune timeout, scoring profile, flag regex, cipher key, and smartblob."),
-    ("quit",    "Quit",                 "q", "Exit autocrypt and restore your terminal."),
+    ("paste",    "Decode a message",    "Paste secret text or code to crack it automatically."),
+    ("file",     "Open a file",         "Decode a text file, image, audio file, or challenge script."),
+    ("rsa",      "Solve RSA numbers",   "Paste n, e, and c when you have an RSA math puzzle."),
+    ("demo",     "Try a sample puzzle", "See AutoCrypt crack a layered secret message in one second."),
+    ("history",  "Recent solves",       "Re-open messages you already decoded in this session."),
+    ("solvers",  "Supported ciphers",   "Search all built-in decoders, ciphers, and math attacks."),
+    ("settings", "Options",             "Adjust time limit, answer style, or add a known password."),
+    ("quit",     "Exit",                "Close AutoCrypt and return to your terminal."),
 ]
 
 SETTING_ITEMS = [
-    ("flag_format",          "Flag format"),
-    ("timeout",              "Timeout (s)"),
-    ("top",                  "Top-N results"),
-    ("profile",              "Scoring profile"),
-    ("key",                  "Cipher key"),
-    ("known_plaintext",      "Known-plaintext crib"),
-    ("wordlist",             "Wordlist path"),
-    ("smartblob_identifier", "Smartblob Identifier"),
+    ("timeout",              "Time limit",         "How long to keep searching before stopping."),
+    ("profile",              "What to look for",   "Choose whether to prefer flags, code, or plain English."),
+    ("key",                  "Password / key",     "If you already know the key, enter it here."),
+    ("known_plaintext",      "Known word (crib)",  "A word you expect inside the answer, if any."),
+    ("flag_format",          "Flag pattern",       "Format to recognize as a flag (e.g. CTF{...})."),
+    ("top",                  "Max answers",        "How many candidate answers to keep."),
+    ("wordlist",             "Wordlist file",      "Optional dictionary file for cracking hashes."),
+    ("smartblob_identifier", "Auto-detect helper", "Inspect wrapped encodings before searching."),
 ]
 
 
 # ---------------------------------------------------------------------------
-# Pure layout helpers (ANSI-safe, exact cell dimensions)
+# ANSI-safe layout helpers
 # ---------------------------------------------------------------------------
 def _c(code: str, text: str) -> str:
     return f"{code}{text}{_RESET}" if ui._color_on() else str(text)
@@ -72,11 +82,10 @@ def _c(code: str, text: str) -> str:
 
 def _size() -> tuple[int, int]:
     ts = shutil.get_terminal_size((90, 26))
-    return max(40, ts.columns), max(14, ts.lines)
+    return max(44, ts.columns), max(16, ts.lines)
 
 
 def _clip_ansi(text: str, width: int) -> str:
-    """Clip text to at most `width` visible cells without cutting ANSI codes."""
     if width <= 0:
         return ""
     s = str(text)
@@ -122,7 +131,7 @@ def _wrap_text(text: str, width: int) -> list[str]:
 
 def _pane(title: str, lines: list[str], w: int, h: int, color: str = "cyan",
           right_label: str = "") -> list[str]:
-    """Render a bordered rounded box of EXACT dimensions (w cols x h rows)."""
+    """Render a rounded box of EXACT dimensions (w cols x h rows)."""
     w = max(6, w)
     h = max(3, h)
     g = ui._glyphs()
@@ -172,12 +181,12 @@ def _hstack(left: list[str], right: list[str], gap: int = 1) -> list[str]:
     height = max(len(left), len(right))
     lw = ui._vis_len(left[0]) if left else 0
     rw = ui._vis_len(right[0]) if right else 0
-    out = []
-    for i in range(height):
-        l = left[i] if i < len(left) else " " * lw
-        r = right[i] if i < len(right) else " " * rw
-        out.append(l + sp + r)
-    return out
+    return [
+        (left[i] if i < len(left) else " " * lw)
+        + sp
+        + (right[i] if i < len(right) else " " * rw)
+        for i in range(height)
+    ]
 
 
 def _keycap(key: str, label: str) -> str:
@@ -191,14 +200,10 @@ def _solver_catalog() -> list[tuple[str, str, str]]:
         names = sorted({s.name for s in REGISTRY}, key=str.lower)
     except Exception:
         names = sorted(ui._HELP.keys(), key=str.lower)
-    rows = []
-    for name in names:
-        desc, ex = ui._HELP.get(name, ("Registered solver.", "unknown ciphertext"))
-        rows.append((name, desc, ex))
-    return rows
+    return [(n, *ui._HELP.get(n, ("Built-in decoder.", "ciphertext"))) for n in names]
 
 
-def _hex_dump(data: bytes, width: int, max_rows: int = 60) -> list[str]:
+def _hex_dump(data: bytes, width: int, max_rows: int = 30) -> list[str]:
     bpr = 16 if width >= 72 else 8
     out = []
     for off in range(0, min(len(data), bpr * max_rows), bpr):
@@ -212,7 +217,6 @@ def _hex_dump(data: bytes, width: int, max_rows: int = 60) -> list[str]:
 
 
 def _copy_to_clipboard(text: str) -> str:
-    """Best-effort clipboard copy via OSC 52 plus native OS tools."""
     data = text.encode("utf-8", "replace")
     b64 = base64.b64encode(data).decode("ascii")
     if len(b64) < 60_000 and getattr(sys.stdout, "isatty", lambda: False)():
@@ -227,15 +231,40 @@ def _copy_to_clipboard(text: str) -> str:
             try:
                 subprocess.run(cmd, input=data, check=True, timeout=2,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                return f"Copied via {cmd[0]}"
+                return "Copied to clipboard!"
             except Exception:
                 continue
-    return "Sent OSC 52 clipboard sequence"
+    return "Copied!"
+
+
+def _cycle(value, presets, delta):
+    if value in presets:
+        return presets[(presets.index(value) + delta) % len(presets)]
+    return presets[0] if delta > 0 else presets[-1]
+
+
+def _human_chain(chain: str) -> str:
+    if not chain:
+        return "Decoded automatically"
+    parts = [p.strip() for p in chain.split(" -> ") if p.strip()]
+    return "  ->  ".join(parts)
 
 
 # ---------------------------------------------------------------------------
-# TUI State
+# State & Inline Modal
 # ---------------------------------------------------------------------------
+@dataclass
+class InputModal:
+    kind: str  # paste | file | rsa | save | setting
+    title: str
+    hint: str
+    value: str = ""
+    multiline: bool = False
+    setting_key: str = ""
+    submit_label: str = "OK"
+    suggestions: list[str] = field(default_factory=list)
+
+
 @dataclass
 class TUIState:
     settings: dict
@@ -244,19 +273,19 @@ class TUIState:
     menu_idx: int = 0
     settings_idx: int = 0
     result_idx: int = 0
-    result_scroll: int = 0
     solver_idx: int = 0
     solver_query: str = ""
     solver_searching: bool = False
     history_idx: int = 0
 
     show_hex: bool = False
-    show_explain: bool = True
+    show_details: bool = False
+    modal: InputModal | None = None
 
     catalog: list[tuple[str, str, str]] = field(default_factory=list)
     history: list[dict] = field(default_factory=list)
 
-    # Active solve state
+    # Solve state
     active_data: bytes = b""
     active_params: str = ""
     active_label: str = ""
@@ -267,16 +296,19 @@ class TUIState:
     solve_elapsed: float = 0.0
     solve_notes: list[str] = field(default_factory=list)
 
-    # Live progress ticker
+    # Live progress
     solve_started: float = 0.0
     solve_active: str = "starting"
-    solve_trace: list[str] = field(default_factory=list)
     solve_frame: int = 0
+    solve_count: int = 0
 
     # Toast notification
     toast: str = ""
     toast_color: str = "green"
     toast_until: float = 0.0
+
+    # Clickable hitboxes updated each render: list of (y_row, x0, x1, action_tuple)
+    hitboxes: list[tuple[int, int, int, tuple]] = field(default_factory=list)
 
     def set_toast(self, msg: str, color: str = "green", secs: float = 3.0) -> None:
         self.toast = msg
@@ -295,21 +327,25 @@ class TUIState:
 # ---------------------------------------------------------------------------
 def render_header(state: TUIState, w: int) -> str:
     g = ui._glyphs()
-    badge = _c(_REV_CYAN, " AUTOCRYPT ")
-    ver = ui.paint(f"v{VERSION}", "bold_cyan")
-    crumb = ui.paint(f" {g['arrow']} {state.view.upper()}", "bold")
-    left = f"{badge} {ver}{crumb}"
+    badge = _c(_REV_CYAN, " AutoCrypt ")
+    ver = ui.paint(f"v{VERSION}", "dim")
+    titles = {
+        "home": "Home",
+        "solving": "Decoding…",
+        "results": "Results",
+        "settings": "Options",
+        "solvers": "Supported Ciphers",
+        "history": "Recent Solves",
+    }
+    page = ui.paint(f" {g['arrow']} {titles.get(state.view, state.view)}", "bold")
+    left = f"{badge} {ver}{page}"
 
     st = state.settings
-    right_parts = [
-        f"{st['timeout']:g}s",
-        st.get("profile", "flag"),
-        "SB:ON" if st.get("smartblob_identifier", True) else "SB:OFF",
-    ]
-    if st.get("key"):
-        right_parts.append(f"key:{st['key'][:10]}")
-    right = ui.paint(f" {g['dot']} ".join(right_parts) + " ", "dim")
-
+    right = ui.paint(
+        f"Limit: {st['timeout']:g}s  {g['dot']}  "
+        f"{PROFILE_LABELS.get(st.get('profile', 'flag'), 'Flag or English')} ",
+        "dim",
+    )
     gap = max(1, w - ui._vis_len(left) - ui._vis_len(right))
     return _pad_cell(left + (" " * gap) + right, w)
 
@@ -317,38 +353,35 @@ def render_header(state: TUIState, w: int) -> str:
 def render_footer(state: TUIState, w: int) -> list[str]:
     lines: list[str] = []
     if state.toast and time.monotonic() < state.toast_until:
-        lines.append(_pad_cell(ui.paint(f"  {state.toast}", state.toast_color), w))
+        lines.append(_pad_cell("  " + ui.paint(state.toast, state.toast_color), w))
     else:
         lines.append(" " * w)
 
-    if state.view == "home":
-        hints = [
-            ("↑↓/jk", "Move"), ("Enter", "Open"), ("p", "Paste"), ("f", "File"),
-            ("r", "RSA"), ("/", "Solvers"), ("s", "Settings"), ("q", "Quit"),
-        ]
-    elif state.view == "solving":
-        hints = [("Esc/Ctrl+C", "Cancel solve")]
-    elif state.view == "results":
-        hints = [
-            ("↑↓", "Rank"), ("r", "Peel top"), ("e", "Explain"), ("x", "Hex"),
-            ("c", "Copy"), ("w", "Save"), ("b/Esc", "Back"), ("q", "Quit"),
-        ]
-    elif state.view == "settings":
-        hints = [
-            ("↑↓", "Select"), ("←→", "Cycle"), ("Enter/Space", "Edit/Toggle"),
-            ("b/Esc", "Back"), ("q", "Quit"),
-        ]
-    elif state.view == "solvers":
-        if state.solver_searching:
-            hints = [("Type", "Filter"), ("Enter", "Lock filter"), ("Esc", "Clear")]
+    if state.modal is not None:
+        m = state.modal
+        if m.multiline:
+            hints = [("Ctrl+V", "Paste"), ("Enter", m.submit_label), ("Esc", "Cancel")]
+        elif m.kind == "file":
+            hints = [("Tab", "Autocomplete"), ("Enter", m.submit_label), ("Esc", "Cancel")]
         else:
-            hints = [("↑↓", "Browse"), ("/", "Search"), ("c", "Clear"), ("b/Esc", "Back"), ("q", "Quit")]
+            hints = [("Enter", m.submit_label), ("Esc", "Cancel")]
+    elif state.view == "home":
+        hints = [("↑↓ / Click", "Choose"), ("Enter", "Open"), ("q", "Exit")]
+    elif state.view == "solving":
+        hints = [("Esc", "Cancel")]
+    elif state.view == "results":
+        hints = [("c", "Copy answer"), ("r", "Decode again"), ("d", "Details"),
+                 ("w", "Save"), ("Esc", "Home")]
+    elif state.view == "settings":
+        hints = [("↑↓", "Select"), ("←→", "Change"), ("Enter", "Edit"), ("Esc", "Done")]
+    elif state.view == "solvers":
+        hints = [("Type", "Search"), ("↑↓", "Browse"), ("Esc", "Back")]
     elif state.view == "history":
-        hints = [("↑↓", "Select"), ("Enter", "Open"), ("r", "Re-run"), ("b/Esc", "Back"), ("q", "Quit")]
+        hints = [("↑↓", "Select"), ("Enter", "Open"), ("Esc", "Back")]
     else:
-        hints = [("q", "Quit")]
+        hints = [("q", "Exit")]
 
-    bar = " ".join(_keycap(k, lbl) for k, lbl in hints)
+    bar = "  ".join(_keycap(k, lbl) for k, lbl in hints)
     if ui._vis_len(bar) > w:
         bar = " ".join(f"{_c(_REV_CYAN, k)} {ui.paint(lbl, 'dim')}" for k, lbl in hints)
     lines.append(_pad_cell(bar, w))
@@ -358,236 +391,222 @@ def render_footer(state: TUIState, w: int) -> list[str]:
 def _render_home(state: TUIState, w: int, h: int) -> list[str]:
     g = ui._glyphs()
     split = w >= 78
-    menu_lines: list[str] = []
-    for i, (key_id, label, hk, _desc) in enumerate(MENU_ITEMS):
+    lw = max(30, min(36, int(w * 0.40))) if split else w
+    rw = w - lw - 1 if split else w
+
+    menu_lines: list[str] = [""]
+    for i, (key_id, label, _desc) in enumerate(MENU_ITEMS):
+        if key_id == "settings":
+            menu_lines.append("")
         selected = (i == state.menu_idx)
-        marker = f"{g['arrow']} " if selected else "  "
-        tag = f"[{hk}]"
-        row = f"{marker}{tag} {label}"
+        row_y = 2 + len(menu_lines)
+        state.hitboxes.append((row_y, 0, lw, ("menu", i)))
+        prefix = f" {g['arrow']} " if selected else "   "
         if selected:
-            menu_lines.append(_c(_SEL_ROW, _pad_cell(f" {row}", (w // 2 - 6) if split else w - 6)))
+            menu_lines.append(_c(_SEL_ROW, _pad_cell(f"{prefix}{label}", lw - 4)))
+        elif key_id == "quit":
+            menu_lines.append(ui.paint(f"{prefix}{label}", "dim"))
         else:
-            menu_lines.append(f" {marker}{ui.paint(tag, 'cyan')} {label}")
-        if key_id == "smart":
-            menu_lines.append(ui.paint(" " + g["h"] * ((w // 2 - 8) if split else max(10, w - 8)), "dim"))
+            menu_lines.append(f"{prefix}{label}")
 
     if not split:
-        return _pane("Actions", menu_lines, w, h, "cyan", f"{len(state.catalog)} solvers")
+        return _pane("What would you like to do?", menu_lines, w, h, "cyan")
 
-    lw = max(32, min(40, int(w * 0.42)))
-    rw = w - lw - 1
-
-    # Build right detail panel
-    _, sel_label, sel_hk, sel_desc = MENU_ITEMS[state.menu_idx]
+    # Friendly right panel
+    sel_id, sel_label, sel_desc = MENU_ITEMS[state.menu_idx]
     right: list[str] = [
-        ui.paint(f"{sel_label}", "bold_cyan") + ui.paint(f"  (shortcut: {sel_hk})", "dim"),
+        "",
+        ui.paint(sel_label, "bold_cyan"),
+        "",
+        *_wrap_text(sel_desc, rw - 6),
+        "",
+        ui.paint(g["h"] * max(10, rw - 4), "dim"),
+        "",
+        ui.paint("Quick start", "bold"),
+        "  1. Pick " + ui.paint("Decode a message", "cyan") + " and paste your text.",
+        "  2. Press " + ui.paint("Enter", "cyan") + " — AutoCrypt finds the answer.",
+        "  3. Press " + ui.paint("c", "cyan") + " to copy the answer.",
         "",
     ]
-    right.extend(_wrap_text(sel_desc, rw - 4))
-    right.append("")
-    right.append(ui.paint("Active configuration", "bold"))
-    st = state.settings
-    right.append(f"  {ui.paint('Timeout  :', 'dim')} {st['timeout']:g}s   "
-                 f"{ui.paint('Profile:', 'dim')} {st.get('profile', 'flag')}")
-    right.append(f"  {ui.paint('Top-N    :', 'dim')} {st['top']}   "
-                 f"{ui.paint('Key    :', 'dim')} {st['key'] or 'auto-crack'}")
-    right.append(f"  {ui.paint('Smartblob:', 'dim')} "
-                 f"{ui.paint('ON', 'green') if st.get('smartblob_identifier', True) else ui.paint('OFF', 'yellow')}   "
-                 f"{ui.paint('Solvers:', 'dim')} {len(state.catalog)}")
-    right.append("")
-    right.append(ui.paint("Recent session solves", "bold"))
     if state.history:
-        for rec in state.history[-5:][::-1]:
-            status_c = "green" if rec.get("is_flag") else ("cyan" if rec.get("count") else "yellow")
-            lbl = rec.get("summary", "(empty)")
-            right.append(f"  {ui.paint(g['dot'], status_c)} {_clip_ansi(lbl, rw - 8)}")
+        right.append(ui.paint("Last solved", "bold"))
+        last = state.history[-1]
+        col = "green" if last.get("is_flag") else "cyan"
+        right.append(f"  {ui.paint(g['dot'], col)} {_clip_ansi(last.get('preview', last.get('summary', '')), rw - 8)}")
     else:
-        right.append(ui.paint("  No solves yet — press p to paste ciphertext.", "dim"))
+        right.append(ui.paint("No puzzle handy? Try ", "dim")
+                     + ui.paint("Try a sample puzzle", "cyan")
+                     + ui.paint("!", "dim"))
 
-    left_box = _pane("Menu", menu_lines, lw, h, "cyan", f"{len(MENU_ITEMS)} items")
-    right_box = _pane("Overview", right, rw, h, "cyan", f"v{VERSION}")
+    if sel_id == "demo":
+        right.append("")
+        right.append(ui.paint("Demo input: Base64 -> Hex -> readable flag", "dim"))
+
+    left_box = _pane("Menu", menu_lines, lw, h, "cyan")
+    right_box = _pane("Welcome to AutoCrypt", right, rw, h, "cyan")
     return _hstack(left_box, right_box, gap=1)
 
 
 def _render_solving(state: TUIState, w: int, h: int) -> list[str]:
     g = ui._glyphs()
     elapsed = max(0.0, time.monotonic() - state.solve_started)
-    budget = float(state.settings.get("timeout", 20.0))
-    nb = state.settings.get("node_budget")
+    budget = max(1.0, float(state.settings.get("timeout", 20.0)))
     spin = g["spin"][state.solve_frame % len(g["spin"])]
-
-    ratio = min(1.0, elapsed / max(0.1, budget))
-    bar_w = max(16, min(48, w - 26))
+    ratio = min(1.0, elapsed / budget)
+    bar_w = max(20, min(46, w - 20))
     filled = round(ratio * bar_w)
-    bar_color = "red" if ratio >= 0.85 else "yellow" if ratio >= 0.6 else "cyan"
-    pbar = ui.paint(g["full"] * filled, bar_color) + ui.paint(g["empty"] * (bar_w - filled), "dim")
+    pbar = ui.paint(g["full"] * filled, "cyan") + ui.paint(g["empty"] * (bar_w - filled), "dim")
 
-    lines = [
+    rem = max(0.0, budget - elapsed)
+    lines = [""] * max(1, (h - 10) // 2)
+    lines.extend([
+        ui.paint(f"  {spin}  Working on your message…", "bold_cyan"),
         "",
-        f"  {ui.paint(spin, 'bold_cyan')}  {ui.paint('Running best-first cryptographic search…', 'bold')}",
+        f"  [{pbar}]  {elapsed:4.1f}s",
         "",
-        f"  {ui.paint('Input   :', 'dim')} {state.active_label or 'ciphertext'} "
-        f"({len(state.active_data)} bytes)",
-        f"  {ui.paint('Active  :', 'dim')} {ui.paint(state.solve_active, 'bold_cyan')}",
-        f"  {ui.paint('Elapsed :', 'dim')} {elapsed:5.1f}s / {budget:.0f}s  [{pbar}]"
-        + (f"  (nodes: {nb})" if nb else ""),
+        ui.paint(f"  Trying method: {state.solve_active}", "dim"),
+        ui.paint(f"  Will stop automatically in {rem:.0f}s if nothing is found.", "dim"),
         "",
-        ui.paint("  Recent solvers tried:", "dim"),
-    ]
-    avail = max(2, h - 11)
-    for name in state.solve_trace[-avail:][::-1]:
-        lines.append(f"    {ui.paint(g['dot'], 'cyan')} {name}")
-    return _pane("Solving", lines, w, h, "cyan", f"{elapsed:.1f}s")
+        ui.paint("  Press Esc anytime to cancel.", "dim"),
+    ])
+    return _pane("Decoding", lines, w, h, "cyan")
 
 
 def _render_results(state: TUIState, w: int, h: int) -> list[str]:
     g = ui._glyphs()
     results = state.solve_results or []
-    fp = state.solve_fp or {}
     if not results:
         lines = [
             "",
-            ui.paint(f"  Status: {state.solve_status or 'NOT_FOUND'}", "bold_yellow"),
+            ui.paint("  Couldn't decode this message yet.", "bold_yellow"),
             "",
+            "  It may be encrypted with a strong password or a modern cipher.",
+            "",
+            ui.paint("  Things you can try:", "bold"),
+            f"    {g['dot']} If you know a password or key, add it in " + ui.paint("Options", "cyan") + ".",
+            f"    {g['dot']} Raise the " + ui.paint("Time limit", "cyan") + " in Options (try 60s).",
+            f"    {g['dot']} Make sure you copied the entire message with no missing letters.",
+            f"    {g['dot']} Press " + ui.paint("Esc", "cyan") + " to go back and try another input.",
         ]
-        msg = {
-            "TIMEOUT": "Time budget expired before a result was recovered. Try increasing Timeout in Settings (s).",
-            "TOO_SHORT": "Input is too short for reliable statistical evidence.",
-            "SOLVER_FAILED": "A solver raised an error or was cut short; output is unreliable.",
-            "NOT_FOUND": "No weakness detected — input looks properly encrypted or random.",
-        }.get(state.solve_status, "No result recovered.")
-        lines.extend("  " + ln for ln in _wrap_text(msg, w - 8))
-        lines.append("")
-        if fp:
-            lines.append(f"  {ui.paint('Fingerprint:', 'dim')} {fp.get('length', 0)} bytes, "
-                         f"entropy {fp.get('entropy', 0.0):.3f} b/B, "
-                         f"charset={fp.get('charset', '?')}, IC={fp.get('ic', 0.0):.4f}")
-            hyps = ", ".join(f"{n} {p:.2f}" for n, p in (fp.get("hypotheses") or [])[:5])
-            if hyps:
-                lines.append(f"  {ui.paint('Hypotheses :', 'dim')} {hyps}")
-        for note in state.solve_notes[:4]:
-            lines.append(ui.paint(f"  Challenge  : {note}", "yellow"))
-        lines.append("")
-        lines.append(ui.format_timing(state.solve_ctx, state.solve_elapsed, state.settings["timeout"]))
-        return _pane("No Weakness Found", lines, w, h, "yellow", f"{state.solve_elapsed:.2f}s")
+        return _pane("No answer found", lines, w, h, "yellow", f"{state.solve_elapsed:.1f}s")
 
-    split = w >= 82
-    lw = max(30, min(42, int(w * 0.40))) if split else w
-    rw = w - lw - 1 if split else w
-
-    # Left: scrollable ranked list
-    list_h = max(3, h - 2)
-    per_item = 2
-    max_vis = max(1, list_h // per_item)
-    idx = max(0, min(state.result_idx, len(results) - 1))
-    state.result_idx = idx
-    start = max(0, min(idx - max_vis // 2, len(results) - max_vis))
+    split = w >= 82 and len(results) > 1
+    lw = max(28, min(36, int(w * 0.36))) if split else 0
+    rw = (w - lw - 1) if split else w
 
     left_lines: list[str] = []
-    for i in range(start, min(len(results), start + max_vis)):
-        item = results[i]
-        selected = (i == idx)
-        conf = float(item.get("confidence", 0.0))
-        badge = " FLAG" if item.get("is_flag") else ""
-        head = f"#{i + 1} {conf:.2f}{badge}"
-        chain = item.get("chain", "")
-        if selected:
-            left_lines.append(_c(_SEL_ROW, _pad_cell(f" {g['arrow']} {head}", lw - 4)))
-            left_lines.append(_c(_SEL_ROW, _pad_cell(f"   {chain}", lw - 4)))
-        else:
-            hc = "bold_green" if item.get("is_flag") else ("cyan" if conf >= 0.75 else "yellow")
-            left_lines.append(f"   {ui.paint(head, hc)}")
-            left_lines.append(ui.paint(f"   {_clip_ansi(chain, lw - 7)}", "dim"))
+    if split:
+        max_vis = max(1, (h - 2) // 2)
+        idx = max(0, min(state.result_idx, len(results) - 1))
+        state.result_idx = idx
+        start = max(0, min(idx - max_vis // 2, len(results) - max_vis))
+        for i in range(start, min(len(results), start + max_vis)):
+            it = results[i]
+            sel = (i == idx)
+            pct = int(round(float(it.get("confidence", 0.0)) * 100))
+            tag = "FLAG" if it.get("is_flag") else f"{pct}%"
+            preview = str(it.get("plaintext", "")).replace("\n", " ").strip()
+            row_y = 2 + len(left_lines)
+            state.hitboxes.append((row_y, 0, lw, ("result", i)))
+            state.hitboxes.append((row_y + 1, 0, lw, ("result", i)))
+            if sel:
+                left_lines.append(_c(_SEL_ROW, _pad_cell(f" {g['arrow']} #{i + 1}  {tag}", lw - 4)))
+                left_lines.append(_c(_SEL_ROW, _pad_cell(f"   {preview}", lw - 4)))
+            else:
+                hc = "bold_green" if it.get("is_flag") else "cyan"
+                left_lines.append(f"   {ui.paint(f'#{i + 1}  {tag}', hc)}")
+                left_lines.append(ui.paint(f"   {_clip_ansi(preview, lw - 7)}", "dim"))
 
-    if not split:
-        return _pane(f"Results ({len(results)})", left_lines, w, h,
-                     "green" if results[0].get("is_flag") else "cyan",
-                     f"{state.solve_elapsed:.2f}s")
-
-    # Right: selected candidate detail
+    idx = max(0, min(state.result_idx, len(results) - 1))
     cur = results[idx]
     plain = str(cur.get("plaintext", ""))
+    is_flag = bool(cur.get("is_flag"))
+    conf = float(cur.get("confidence", 0.0))
+    pct = int(round(conf * 100))
+
+    headline = (
+        ui.paint("Answer found!", "bold_green")
+        if is_flag
+        else (ui.paint("Likely answer", "bold_cyan") if conf >= 0.75 else ui.paint("Possible answer", "bold_yellow"))
+    )
     detail: list[str] = [
-        f"{ui.paint(f'Candidate #{idx + 1}', 'bold')}  {ui.confidence_bar(cur.get('confidence', 0.0), 10)}"
-        + (ui.paint(" [FLAG]", "bold_green") if cur.get("is_flag") else ""),
-        f"{ui.paint('Chain:', 'dim')} {ui._format_chain(cur.get('chain', ''))}",
+        f"  {headline}  " + ui.paint(f"({pct}% sure  {g['dot']}  {state.solve_elapsed:.2f}s)", "dim"),
+        "",
     ]
-    reason = cur.get("_reason", "")
-    if reason:
-        detail.append(f"{ui.paint('Note :', 'dim')} {ui.paint(reason, 'yellow' if 'LOW' in reason else 'dim')}")
-
-    if state.show_explain:
-        try:
-            from autocrypt.explain import explain_chain
-            layers = list(explain_chain(cur.get("chain", "")))
-            if layers:
-                detail.append(ui.paint("Layers:", "dim"))
-                for ln in layers[:4]:
-                    detail.append(f"  {ui.paint(g['tree'], 'dim')} {_clip_ansi(ln, rw - 9)}")
-        except Exception:
-            pass
-
-    detail.append(ui.paint(g["h"] * max(8, rw - 4), "dim"))
-    mode_lbl = "HEX" if state.show_hex else "TEXT"
-    detail.append(ui.paint(f"Plaintext ({mode_lbl}, {len(plain)} chars):", "bold"))
 
     if state.show_hex:
-        detail.extend(_hex_dump(plain.encode("utf-8", "replace"), rw - 4, max_rows=max(4, h - len(detail) - 5)))
+        detail.append(ui.paint("  Raw bytes (hex view — press x for normal text):", "dim"))
+        detail.extend("  " + ln for ln in _hex_dump(plain.encode("utf-8", "replace"), rw - 6, max_rows=max(4, h - 10)))
     else:
         flag_re = None
         try:
             flag_re = re.compile(state.settings["flag_format"], re.DOTALL)
         except re.error:
             pass
-        wrapped = _wrap_text(plain[:4000], rw - 4)
-        for ln in wrapped:
-            if cur.get("is_flag") and ui._color_on():
-                ln = ui._highlight_flag(ln, flag_re)
-            detail.append(ln)
+        wrapped = _wrap_text(plain[:4000], rw - 8)
+        for ln in wrapped[:max(4, h - (12 if state.show_details else 8))]:
+            shown = ui._highlight_flag(ln, flag_re) if (is_flag and ui._color_on()) else ln
+            detail.append("  " + shown)
         if len(plain) > 4000:
-            detail.append(ui.paint("[truncated — press w to save full plaintext]", "dim"))
+            detail.append(ui.paint("  … (trimmed — press w to save the full message)", "dim"))
 
-    # Footer timing inside right pane bottom row if space permits
-    max_body = h - 2
-    if len(detail) > max_body - 2:
-        detail = detail[:max_body - 2]
-    while len(detail) < max_body - 1:
+    if state.show_details:
         detail.append("")
-    detail.append(ui.format_timing(state.solve_ctx, state.solve_elapsed, state.settings["timeout"]))
+        detail.append(ui.paint("  " + g["h"] * max(10, rw - 8), "dim"))
+        detail.append(f"  {ui.paint('How it was solved:', 'bold')} {_human_chain(cur.get('chain', ''))}")
+        try:
+            from autocrypt.explain import explain_chain
+            for step in list(explain_chain(cur.get("chain", "")))[:3]:
+                detail.append(ui.paint(f"    {g['tree']} {step}", "dim"))
+        except Exception:
+            pass
+        fp = state.solve_fp or {}
+        if fp:
+            detail.append(ui.paint(
+                f"  Input: {fp.get('length', 0)} bytes, type={fp.get('charset', '?')}, "
+                f"randomness={fp.get('entropy', 0.0):.2f}/8", "dim"
+            ))
+    else:
+        detail.append("")
+        detail.append(ui.paint(f"  Solved using: {_human_chain(cur.get('chain', ''))}", "dim"))
+        detail.append(ui.paint("  Press d to see full details, or c to copy this answer.", "dim"))
 
-    lcolor = "green" if results[0].get("is_flag") else "cyan"
-    rcolor = "green" if cur.get("is_flag") else "cyan"
-    left_box = _pane(f"Results ({idx + 1}/{len(results)})", left_lines, lw, h, lcolor,
-                     f"{state.solve_elapsed:.2f}s")
-    right_box = _pane("Inspector", detail, rw, h, rcolor, mode_lbl)
+    rcolor = "green" if is_flag else "cyan"
+    title = "Decoded message" if not split else f"Answer #{idx + 1}"
+    if not split:
+        return _pane(title, detail, w, h, rcolor, f"{state.solve_elapsed:.2f}s")
+    left_box = _pane(f"Answers ({len(results)})", left_lines, lw, h, rcolor)
+    right_box = _pane(title, detail, rw, h, rcolor, "HEX" if state.show_hex else "TEXT")
     return _hstack(left_box, right_box, gap=1)
 
 
 def _render_settings(state: TUIState, w: int, h: int) -> list[str]:
     g = ui._glyphs()
     st = state.settings
-    lines: list[str] = [ui.paint("  Use ↑↓ to select, ←→ to cycle presets, Enter/Space to edit or toggle.", "dim"), ""]
-    for i, (key, label) in enumerate(SETTING_ITEMS):
+    lines: list[str] = [ui.paint("  Pick an option below. Use ←/→ to cycle, or Enter to type a value.", "dim"), ""]
+    for i, (key, label, help_txt) in enumerate(SETTING_ITEMS):
         val = st.get(key)
         if key == "smartblob_identifier":
-            disp = "ON" if val else "OFF"
+            disp = "On" if val else "Off"
         elif key == "timeout":
             disp = f"{float(val):g} seconds"
+        elif key == "profile":
+            disp = PROFILE_LABELS.get(str(val), str(val))
         elif val == "" or val is None:
-            disp = "(auto / none)"
+            disp = "None"
         else:
             disp = str(val)
-        selected = (i == state.settings_idx)
-        arrow = f"{g['arrow']} " if selected else "  "
-        raw = f" {arrow}{label:<22} : {disp}"
-        if selected:
-            lines.append(_c(_SEL_ROW, _pad_cell(raw, w - 4)))
+        sel = (i == state.settings_idx)
+        row_y = 2 + len(lines)
+        state.hitboxes.append((row_y, 0, w, ("setting", i)))
+        prefix = f" {g['arrow']} " if sel else "   "
+        if sel:
+            lines.append(_c(_SEL_ROW, _pad_cell(f"{prefix}{label:<20}  {disp}", w - 4)))
+            lines.append(ui.paint(f"      {help_txt}", "cyan"))
         else:
-            vcolor = "green" if key == "smartblob_identifier" and val else ("yellow" if key == "smartblob_identifier" else "white")
-            lines.append(f"   {ui.paint(f'{label:<22}', 'cyan')} : {ui.paint(disp, vcolor)}")
-    lines.append("")
-    lines.append(ui.paint("  Tip: Press s anywhere in the menu or results view to open Settings.", "dim"))
-    return _pane("Settings", lines, w, h, "cyan", "auto-saved where supported")
+            vc = "green" if key == "smartblob_identifier" and val else "white"
+            lines.append(f"{prefix}{ui.paint(f'{label:<20}', 'cyan')}  {ui.paint(disp, vc)}")
+    return _pane("Options", lines, w, h, "cyan", "Esc when done")
 
 
 def _render_solvers(state: TUIState, w: int, h: int) -> list[str]:
@@ -596,76 +615,132 @@ def _render_solvers(state: TUIState, w: int, h: int) -> list[str]:
     split = w >= 78
     lw = max(28, min(36, int(w * 0.38))) if split else w
     rw = w - lw - 1 if split else w
-
     if items:
-        idx = max(0, min(state.solver_idx, len(items) - 1))
-        state.solver_idx = idx
-    else:
-        idx = 0
+        state.solver_idx = max(0, min(state.solver_idx, len(items) - 1))
+    idx = state.solver_idx
 
-    search_bar = (
-        ui.paint(" / ", "bold_cyan")
-        + (state.solver_query or ui.paint("type to filter…", "dim"))
-        + (ui.paint("_", "bold_cyan") if state.solver_searching else "")
+    search_line = ui.paint(" Search: ", "bold_cyan") + (
+        state.solver_query + ui.paint("_", "bold_cyan")
+        if state.solver_query or True else ""
     )
+    left_lines = [search_line, ui.paint(g["h"] * max(6, lw - 4), "dim")]
     list_h = max(2, h - 4)
     start = max(0, min(idx - list_h // 2, max(0, len(items) - list_h)))
-    left_lines = [search_bar, ui.paint(g["h"] * max(6, lw - 4), "dim")]
     for i in range(start, min(len(items), start + list_h)):
         name = items[i][0]
+        row_y = 2 + len(left_lines)
+        state.hitboxes.append((row_y, 0, lw, ("solver", i)))
         if i == idx:
             left_lines.append(_c(_SEL_ROW, _pad_cell(f" {g['arrow']} {name}", lw - 4)))
         else:
             left_lines.append(f"   {name}")
     if not items:
-        left_lines.append(ui.paint("   (no matches)", "yellow"))
+        left_lines.append(ui.paint("   No matching ciphers.", "yellow"))
 
     if not split:
-        return _pane(f"Solvers ({len(items)})", left_lines, w, h, "cyan")
+        return _pane(f"Supported Ciphers ({len(items)})", left_lines, w, h, "cyan")
 
     if items:
         name, desc, ex = items[idx]
         detail = [
+            "",
             ui.paint(name, "bold_cyan"),
             "",
-            ui.paint("Description", "bold"),
-            *_wrap_text(desc, rw - 4),
+            *_wrap_text(desc, rw - 6),
             "",
-            ui.paint("Example input", "bold"),
-            *_wrap_text(ex, rw - 4),
+            ui.paint("Looks like:", "bold"),
+            *_wrap_text(ex, rw - 6),
         ]
     else:
-        detail = ["", ui.paint("  No registered solver matches your filter.", "yellow")]
-
-    left_box = _pane(f"Solvers ({len(items)})", left_lines, lw, h, "cyan")
-    right_box = _pane("Details", detail, rw, h, "cyan")
-    return _hstack(left_box, right_box, gap=1)
+        detail = ["", ui.paint("  Try clearing your search with Backspace.", "dim")]
+    return _hstack(
+        _pane(f"Ciphers ({len(items)})", left_lines, lw, h, "cyan"),
+        _pane("About", detail, rw, h, "cyan"),
+        gap=1,
+    )
 
 
 def _render_history(state: TUIState, w: int, h: int) -> list[str]:
     g = ui._glyphs()
     if not state.history:
-        return _pane("History", ["", ui.paint("  No solves yet in this session.", "dim")], w, h, "cyan")
+        return _pane("Recent Solves", [
+            "",
+            ui.paint("  Nothing solved yet.", "dim"),
+            "",
+            ui.paint("  Once you decode a message, it will show up here so you can re-open it anytime.", "dim"),
+        ], w, h, "cyan")
     items = list(reversed(state.history))
-    idx = max(0, min(state.history_idx, len(items) - 1))
-    state.history_idx = idx
-    lines = []
-    for i, rec in enumerate(items[:max(1, h - 2)]):
-        selected = (i == idx)
+    state.history_idx = max(0, min(state.history_idx, len(items) - 1))
+    lines = [""]
+    for i, rec in enumerate(items[:max(1, h - 4)]):
+        sel = (i == state.history_idx)
+        row_y = 2 + len(lines)
+        state.hitboxes.append((row_y, 0, w, ("history", i)))
         ts = rec.get("time", "")
-        lbl = rec.get("summary", "(empty)")
-        meta = f"{rec.get('elapsed', 0.0):.2f}s"
-        raw = f" {g['arrow'] if selected else ' '} [{ts}] {lbl}  ({meta})"
-        if selected:
-            lines.append(_c(_SEL_ROW, _pad_cell(raw, w - 4)))
+        lbl = rec.get("preview") or rec.get("summary", "(empty)")
+        prefix = f" {g['arrow']} " if sel else "   "
+        if sel:
+            lines.append(_c(_SEL_ROW, _pad_cell(f"{prefix}{ts}  {lbl}", w - 4)))
         else:
-            col = "green" if rec.get("is_flag") else ("cyan" if rec.get("count") else "yellow")
-            lines.append(ui.paint(raw, col))
-    return _pane(f"Session History ({len(items)})", lines, w, h, "cyan", "Enter=open  r=re-run")
+            col = "green" if rec.get("is_flag") else "white"
+            lines.append(ui.paint(f"{prefix}{ts}  {_clip_ansi(lbl, w - 16)}", col))
+    return _pane("Recent Solves", lines, w, h, "cyan", "Enter to open")
+
+
+def _overlay_modal(base_rows: list[str], modal: InputModal, w: int, h: int) -> list[str]:
+    """Composite a crisp centered popup dialog over the current screen."""
+    mw = max(40, min(74, w - 6))
+    inner_w = mw - 4
+    body: list[str] = [ui.paint(modal.hint, "dim"), ""]
+
+    if modal.multiline:
+        box_h = max(4, min(8, h - 13))
+        wrapped = _wrap_text(modal.value + "_", inner_w - 2) if modal.value else ["_"]
+        shown = wrapped[-box_h:]
+        while len(shown) < box_h:
+            shown.append("")
+        g = ui._glyphs()
+        body.append(ui.paint(g["h"] * inner_w, "dim"))
+        for ln in shown:
+            body.append(f" {ln}")
+        body.append(ui.paint(g["h"] * inner_w, "dim"))
+        chars = len(modal.value)
+        if chars:
+            body.append(ui.paint(f" {chars} characters pasted — ready to decode!", "green"))
+        else:
+            body.append(ui.paint(" Tip: Press Ctrl+V (or Cmd+V) to paste right here.", "dim"))
+    else:
+        shown = modal.value[-(inner_w - 4):]
+        field_text = _pad_cell(f" {shown}_", inner_w)
+        body.append(_c("\033[48;5;236m\033[97m", field_text))
+        if modal.suggestions:
+            body.append("")
+            body.append(ui.paint(" Matches: " + ", ".join(modal.suggestions[:4]), "dim"))
+
+    body.append("")
+    ok_btn = _c(_BTN_ACTIVE, f"  {modal.submit_label}  ")
+    cancel_btn = _c(_BTN_IDLE, "  Cancel (Esc)  ")
+    body.append(f"  {ok_btn}   {cancel_btn}")
+
+    mh = len(body) + 2
+    box = _pane(modal.title, body, mw, mh, "cyan")
+    x0 = max(0, (w - mw) // 2)
+    y0 = max(1, (h - mh) // 2)
+
+    out = list(base_rows)
+    for dy, brow in enumerate(box):
+        y = y0 + dy
+        if 0 <= y < len(out):
+            left_part = _clip_ansi(out[y], x0)
+            left_pad = left_part + (" " * max(0, x0 - ui._vis_len(left_part)))
+            # Dim right remainder simply with spaces to avoid ANSI misalignment
+            right_len = max(0, w - x0 - mw)
+            out[y] = _pad_cell(left_pad + brow + (" " * right_len), w)
+    return out
 
 
 def render_frame(state: TUIState, w: int, h: int) -> str:
-    """Render a complete screen buffer of exact size (w x h) with no flicker."""
+    state.hitboxes = []
     body_h = max(6, h - 3)
     if state.view == "home":
         body = _render_home(state, w, body_h)
@@ -687,13 +762,49 @@ def render_frame(state: TUIState, w: int, h: int) -> str:
     while len(rows) < h - 2:
         rows.append(" " * w)
     rows.extend(render_footer(state, w))
+    if state.modal is not None:
+        rows = _overlay_modal(rows, state.modal, w, h)
     return HOME_POS + "\n".join(r + CLR_EOL for r in rows[:h])
 
 
 # ---------------------------------------------------------------------------
-# Keystroke reader (POSIX raw termios / Windows msvcrt)
+# Keystroke + bracketed paste + SGR mouse reader
 # ---------------------------------------------------------------------------
-def _decode_posix_key(fd: int, timeout: float = 0.1) -> str | None:
+def _parse_sgr_mouse(seq: bytes) -> tuple | None:
+    """Parse SGR mouse sequence like b'[<0;12;5M' -> ('MOUSE', btn, col, row)."""
+    m = re.fullmatch(rb"\[<(\d+);(\d+);(\d+)([mM])", seq)
+    if not m:
+        return None
+    btn, col, row, kind = int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4)
+    if kind == b"M" and btn == 0:
+        return ("CLICK", col - 1, row - 1)
+    if kind == b"M" and btn == 64:
+        return "UP"
+    if kind == b"M" and btn == 65:
+        return "DOWN"
+    return None
+
+
+def _read_bracketed_paste(fd: int) -> str:
+    import select
+    buf = bytearray()
+    end_marker = b"\x1b[201~"
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and len(buf) < 512_000:
+        r, _, _ = select.select([fd], [], [], 0.15)
+        if not r:
+            break
+        chunk = os.read(fd, 8192)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        idx = buf.find(end_marker)
+        if idx != -1:
+            return bytes(buf[:idx]).decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+    return bytes(buf).decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _decode_posix_key(fd: int, timeout: float = 0.1):
     import select
     r, _, _ = select.select([fd], [], [], timeout)
     if not r:
@@ -712,9 +823,8 @@ def _decode_posix_key(fd: int, timeout: float = 0.1) -> str | None:
     if b == b"\t":
         return "TAB"
     if b == b"\x1b":
-        # Check for ANSI escape sequence
         seq = b""
-        while len(seq) < 6:
+        while len(seq) < 24:
             rr, _, _ = select.select([fd], [], [], 0.03)
             if not rr:
                 break
@@ -722,8 +832,12 @@ def _decode_posix_key(fd: int, timeout: float = 0.1) -> str | None:
             if not nb:
                 break
             seq += nb
+            if seq == b"[200~":
+                return ("PASTE", _read_bracketed_paste(fd))
             if nb.isalpha() or nb == b"~":
                 break
+        if seq.startswith(b"[<"):
+            return _parse_sgr_mouse(seq)
         mapping = {
             b"[A": "UP", b"OA": "UP",
             b"[B": "DOWN", b"OB": "DOWN",
@@ -732,9 +846,9 @@ def _decode_posix_key(fd: int, timeout: float = 0.1) -> str | None:
             b"[5~": "PGUP", b"[6~": "PGDN",
             b"[H": "HOME", b"[1~": "HOME", b"OH": "HOME",
             b"[F": "END", b"[4~": "END", b"OF": "END",
+            b"\r": "ALT_ENTER", b"\n": "ALT_ENTER",
         }
         return mapping.get(seq, "ESC" if not seq else "UNKNOWN")
-    # UTF-8 multi-byte character
     if b[0] >= 0xC0:
         need = 1 if b[0] < 0xE0 else (2 if b[0] < 0xF0 else 3)
         buf = b
@@ -775,7 +889,7 @@ class KeyReader:
             self._fd = None
             self._old = None
 
-    def read(self, timeout: float = 0.1) -> str | None:
+    def read(self, timeout: float = 0.1):
         if self._posix and self._fd is not None:
             return _decode_posix_key(self._fd, timeout)
         if os.name == "nt":
@@ -806,96 +920,16 @@ class KeyReader:
         time.sleep(timeout)
         return None
 
-    def pause(self):
-        """Temporarily restore normal cooked terminal mode for text input."""
-        if self._posix and self._fd is not None and self._old is not None:
-            import termios
-            termios.tcsetattr(self._fd, termios.TCSADRAIN, self._old)
-
-    def resume(self):
-        if self._posix and self._fd is not None:
-            import tty
-            tty.setraw(self._fd)
-
 
 # ---------------------------------------------------------------------------
-# Cooked-mode prompts (safe for large multi-line pastes & file paths)
-# ---------------------------------------------------------------------------
-def _prompt_line(reader: KeyReader, title: str, hint: str, default: str = "") -> str | None:
-    reader.pause()
-    sys.stdout.write(EXIT_ALT)
-    sys.stdout.flush()
-    try:
-        print(ui.box(title, [hint], color="cyan"))
-        prompt = f"> " if not default else f"[{default}] > "
-        try:
-            val = input(ui.paint(prompt, "bold_cyan"))
-        except (EOFError, KeyboardInterrupt):
-            return None
-        return val
-    finally:
-        sys.stdout.write(ENTER_ALT)
-        sys.stdout.flush()
-        reader.resume()
-
-
-def _prompt_multiline(reader: KeyReader, title: str, hint: str) -> str | None:
-    reader.pause()
-    sys.stdout.write(EXIT_ALT)
-    sys.stdout.flush()
-    try:
-        print(ui.box(title, [hint], color="cyan"))
-        lines = []
-        while True:
-            try:
-                ln = input()
-            except EOFError:
-                break
-            except KeyboardInterrupt:
-                return None
-            if not ln:
-                break
-            lines.append(ln)
-        return "\n".join(lines)
-    finally:
-        sys.stdout.write(ENTER_ALT)
-        sys.stdout.flush()
-        reader.resume()
-
-
-def _save_results_interactive(reader: KeyReader, results: list, state: TUIState) -> None:
-    path = _prompt_line(reader, "Save Results", "Enter output path (.txt or .json); blank cancels.")
-    if not path or not path.strip():
-        state.set_toast("Save cancelled", "yellow")
-        return
-    public = [{k: row[k] for k in ("chain", "plaintext", "confidence", "is_flag")}
-              for row in results]
-    try:
-        out = Path(path.strip()).expanduser()
-        if out.parent and not out.parent.exists():
-            out.parent.mkdir(parents=True, exist_ok=True)
-        if out.suffix.lower() == ".json":
-            out.write_text(json.dumps(public, ensure_ascii=False, indent=2) + "\n",
-                           encoding="utf-8")
-        else:
-            text = "\n\n".join(
-                f"{i}. {row['chain']}\nConfidence: {row['confidence']:.2f}"
-                f"{' FLAG' if row['is_flag'] else ''}\n{row['plaintext']}"
-                for i, row in enumerate(results, 1))
-            out.write_text(text + "\n", encoding="utf-8")
-        state.set_toast(f"Saved {len(results)} result(s) to {out}", "green")
-    except OSError as exc:
-        state.set_toast(f"Could not save: {exc}", "red", 4.0)
-
-
-# ---------------------------------------------------------------------------
-# Threaded solver execution with live TUI updates
+# Threaded solver execution (updates TUI smoothly without freezing)
 # ---------------------------------------------------------------------------
 def _run_solve(reader: KeyReader, state: TUIState, data: bytes, params: str = "",
-               label: str = "ciphertext", notes: list[str] | None = None) -> None:
+               label: str = "message", notes: list[str] | None = None) -> None:
     import autocrypt
     from autocrypt.failures import DEFAULT_FILE
 
+    state.modal = None
     state.prev_view = state.view
     state.view = "solving"
     state.active_data = data
@@ -903,18 +937,17 @@ def _run_solve(reader: KeyReader, state: TUIState, data: bytes, params: str = ""
     state.active_label = label
     state.solve_notes = list(notes or [])
     state.solve_started = time.monotonic()
-    state.solve_active = "fingerprinting"
-    state.solve_trace = []
+    state.solve_active = "Analyzing text…"
     state.solve_frame = 0
+    state.solve_count = 0
 
     done = threading.Event()
     box_out: dict = {}
 
     def progress(name: str) -> None:
-        if name and name != state.solve_active:
+        if name:
             state.solve_active = name
-            if not state.solve_trace or state.solve_trace[-1] != name:
-                state.solve_trace.append(name)
+            state.solve_count += 1
 
     def worker() -> None:
         try:
@@ -924,7 +957,6 @@ def _run_solve(reader: KeyReader, state: TUIState, data: bytes, params: str = ""
                 _sb_saved = _bi.load_saved()
             except Exception:
                 _sb_saved = None
-            _use_inmem = _sb_saved is None
             fp, results, ctx = autocrypt.solve_data(
                 data,
                 flag_format=state.settings["flag_format"],
@@ -937,9 +969,9 @@ def _run_solve(reader: KeyReader, state: TUIState, data: bytes, params: str = ""
                 flag_format_explicit=state.settings["flag_format_explicit"],
                 key=state.settings.get("key", ""),
                 profile=state.settings.get("profile", "flag"),
-                node_budget=state.settings.get("node_budget"),
-                smartblob=(state.settings.get("smartblob_identifier") if _use_inmem else None),
-                smartblob_source=("tui settings" if _use_inmem else ""),
+                node_budget=None,
+                smartblob=(state.settings.get("smartblob_identifier") if _sb_saved is None else None),
+                smartblob_source=("tui settings" if _sb_saved is None else ""),
                 failure_log_path=DEFAULT_FILE,
             )
             box_out["fp"] = fp
@@ -951,8 +983,7 @@ def _run_solve(reader: KeyReader, state: TUIState, data: bytes, params: str = ""
         finally:
             done.set()
 
-    t = threading.Thread(target=worker, daemon=True)
-    t.start()
+    threading.Thread(target=worker, daemon=True).start()
 
     cancelled = False
     while not done.is_set():
@@ -963,42 +994,42 @@ def _run_solve(reader: KeyReader, state: TUIState, data: bytes, params: str = ""
         key = reader.read(0.08)
         if key in ("ESC", "CTRL_C"):
             cancelled = True
-            state.set_toast("Cancelling solve… (waiting for active solver)", "yellow")
             break
 
     if cancelled:
         state.view = "home"
-        state.set_toast("Solve cancelled", "yellow")
+        state.set_toast("Cancelled.", "yellow")
+        return
+    if "error" in box_out:
+        state.view = "home"
+        state.set_toast(f"Something went wrong: {box_out['error']}", "red", 4.0)
         return
 
     elapsed = time.monotonic() - state.solve_started
-    if "error" in box_out:
-        state.view = "home"
-        state.set_toast(f"Solve error: {box_out['error']}", "red", 4.0)
-        return
-
     state.solve_fp = box_out["fp"]
     state.solve_results = box_out["results"]
     state.solve_status = box_out["status"]
     state.solve_ctx = box_out["ctx"]
     state.solve_elapsed = elapsed
     state.result_idx = 0
-    state.result_scroll = 0
     state.show_hex = False
+    state.show_details = False
     state.view = "results"
 
-    # Record in session history
     res = state.solve_results
     if res:
         top = res[0]
         is_flag = bool(top.get("is_flag"))
-        summary = f"{'[FLAG] ' if is_flag else ''}{top.get('chain', '')} ({top.get('confidence', 0):.2f})"
+        pv = str(top.get("plaintext", "")).replace("\n", " ").strip()[:48]
+        summary = f"{'[FLAG] ' if is_flag else ''}{pv}"
     else:
         is_flag = False
-        summary = f"{label}: {state.solve_status}"
+        pv = f"{label}: no answer found"
+        summary = pv
     state.history.append({
-        "time": time.strftime("%H:%M:%S"),
+        "time": time.strftime("%H:%M"),
         "label": label,
+        "preview": pv,
         "summary": summary,
         "count": len(res),
         "is_flag": is_flag,
@@ -1012,131 +1043,210 @@ def _run_solve(reader: KeyReader, state: TUIState, data: bytes, params: str = ""
         "ctx": state.solve_ctx,
     })
     if res and res[0].get("is_flag"):
-        state.set_toast("FLAG recovered! Press c to copy or r to peel another layer.", "bold_green", 4.0)
+        state.set_toast("Solved! Press c to copy your answer.", "bold_green", 4.0)
 
 
 # ---------------------------------------------------------------------------
-# Action handlers
+# Modal handling (everything stays inside the TUI!)
 # ---------------------------------------------------------------------------
-def _cycle(value, presets, delta):
-    if value in presets:
-        idx = (presets.index(value) + delta) % len(presets)
-        return presets[idx]
-    return presets[0] if delta > 0 else presets[-1]
-
-
-def _action_paste(reader: KeyReader, state: TUIState, smart: bool = False) -> None:
-    if smart:
-        nb_raw = _prompt_line(reader, "Smart Search", "Node budget (iterations); blank = 2500.", "2500")
-        if nb_raw is None:
-            return
-        state.settings["node_budget"] = int(nb_raw.strip()) if nb_raw.strip().isdigit() else 2500
+def _update_file_suggestions(modal: InputModal) -> None:
+    if modal.kind != "file":
+        return
+    p = os.path.expanduser(modal.value.strip())
+    if not p:
+        hits = sorted(os.listdir("."))[:6]
     else:
-        state.settings["node_budget"] = None
-    text = _prompt_multiline(
-        reader,
-        "Paste Ciphertext (Smart)" if smart else "Paste Ciphertext",
-        "Paste data below; press Enter on a blank line or Ctrl-D to solve (Ctrl-C cancels).",
-    )
-    if not text:
-        state.set_toast("No input entered", "yellow")
+        hits = sorted(glob.glob(p + "*"))[:6]
+    modal.suggestions = [os.path.basename(h.rstrip("/")) or h for h in hits]
+
+
+def _submit_modal(reader: KeyReader, state: TUIState) -> None:
+    m = state.modal
+    if m is None:
         return
-    _run_solve(reader, state, text.encode("utf-8"), label=("smart paste" if smart else "paste"))
+    val = m.value.strip()
+    kind = m.kind
+    state.modal = None
+
+    if kind == "paste":
+        if not val:
+            state.set_toast("Paste a message first.", "yellow")
+            return
+        _run_solve(reader, state, m.value.encode("utf-8"), label="pasted message")
+    elif kind == "file":
+        if not val:
+            return
+        import shlex
+        import autocrypt.challenge as challenge
+        try:
+            data, notes, source = challenge.load([os.path.expanduser(p) for p in shlex.split(val)])
+        except (OSError, ValueError) as exc:
+            state.set_toast(f"Could not open file: {exc}", "red", 4.0)
+            return
+        _run_solve(reader, state, data, label=source or val, notes=notes)
+    elif kind == "rsa":
+        if not val:
+            return
+        fields, _unknown = ui._parse_rsa_spec(m.value)
+        if "n" not in fields or "c" not in fields or ("e" not in fields and "d" not in fields):
+            state.set_toast("Please include n, c, and e (or d).", "red", 4.0)
+            return
+        spec = ",".join(f"{k}={fields[k]}" for k in ("n", "e", "c", "p", "q", "d") if k in fields)
+        _run_solve(reader, state, spec.encode("utf-8"), params=spec, label="RSA puzzle")
+    elif kind == "save":
+        res = state.solve_results or []
+        if not val or not res:
+            return
+        try:
+            out = Path(os.path.expanduser(val))
+            if out.parent and not out.parent.exists():
+                out.parent.mkdir(parents=True, exist_ok=True)
+            if out.suffix.lower() == ".json":
+                public = [{k: row[k] for k in ("chain", "plaintext", "confidence", "is_flag")} for row in res]
+                out.write_text(json.dumps(public, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            else:
+                text = "\n\n".join(
+                    f"{i}. {row['chain']}\n{row['plaintext']}" for i, row in enumerate(res, 1)
+                )
+                out.write_text(text + "\n", encoding="utf-8")
+            state.set_toast(f"Saved to {out}", "green")
+        except OSError as exc:
+            state.set_toast(f"Could not save: {exc}", "red", 4.0)
+    elif kind == "setting":
+        k = m.setting_key
+        st = state.settings
+        try:
+            if k == "flag_format":
+                ok, err = ui._valid_regex(m.value)
+                if not ok:
+                    raise ValueError(err)
+                st[k] = m.value
+                st["flag_format_explicit"] = True
+            elif k == "timeout":
+                v = float(val)
+                if v <= 0:
+                    raise ValueError("must be greater than 0")
+                st[k] = v
+            elif k == "top":
+                v = int(val)
+                if v < 1:
+                    raise ValueError("must be at least 1")
+                st[k] = v
+            else:
+                st[k] = val if k in ("key", "wordlist") else m.value
+            state.set_toast("Saved!", "green")
+        except ValueError as exc:
+            state.set_toast(f"Invalid value: {exc}", "red", 4.0)
 
 
-def _action_file(reader: KeyReader, state: TUIState) -> None:
-    import shlex
-    import autocrypt.challenge as challenge
-    raw = _prompt_line(reader, "Load File / Challenge",
-                       "Path(s) to data .txt / PNG / WAV and/or challenge .py (space-separated).")
-    if not raw or not raw.strip():
+def _handle_modal_key(reader: KeyReader, state: TUIState, key) -> None:
+    m = state.modal
+    if m is None:
         return
-    try:
-        data, notes, source = challenge.load(shlex.split(raw.strip()))
-    except (OSError, ValueError) as exc:
-        state.set_toast(f"Cannot load file: {exc}", "red", 4.0)
+    if key == "ESC":
+        state.modal = None
         return
-    state.settings["node_budget"] = None
-    _run_solve(reader, state, data, label=source or raw.strip(), notes=notes)
-
-
-def _action_rsa(reader: KeyReader, state: TUIState) -> None:
-    text = _prompt_multiline(
-        reader,
-        "RSA Studio",
-        "Paste n=..., e=..., c=... (optional p, q, d; hex auto-detected). Blank line finishes.",
-    )
-    if not text or not text.strip():
+    if isinstance(key, tuple) and key[0] == "PASTE":
+        m.value += key[1]
+        if not m.multiline:
+            m.value = m.value.replace("\n", " ").strip()
+        _update_file_suggestions(m)
         return
-    fields, unknown = ui._parse_rsa_spec(text)
-    if unknown:
-        state.set_toast(f"Skipped {len(unknown)} unrecognized line(s)", "yellow")
-    if "n" not in fields or "c" not in fields or ("e" not in fields and "d" not in fields):
-        state.set_toast("Need n, c, and at least one of e or d", "red", 4.0)
+    if key == "BACKSPACE":
+        m.value = m.value[:-1]
+        _update_file_suggestions(m)
         return
-    spec = ",".join(f"{k}={fields[k]}" for k in ("n", "e", "c", "p", "q", "d") if k in fields)
-    state.settings["node_budget"] = None
-    _run_solve(reader, state, spec.encode("utf-8"), params=spec, label="RSA params")
+    if key == "TAB" and m.kind == "file":
+        p = os.path.expanduser(m.value.strip())
+        matches = sorted(glob.glob(p + "*")) if p else sorted(os.listdir("."))
+        if matches:
+            m.value = matches[0] + ("/" if os.path.isdir(matches[0]) else "")
+            _update_file_suggestions(m)
+        return
+    if key in ("CTRL_D", "ALT_ENTER"):
+        _submit_modal(reader, state)
+        return
+    if key == "ENTER":
+        if m.multiline and not m.value.strip():
+            return
+        _submit_modal(reader, state)
+        return
+    if isinstance(key, str) and len(key) == 1 and key.isprintable():
+        m.value += key
+        _update_file_suggestions(m)
 
 
-def _edit_setting(reader: KeyReader, state: TUIState, key: str, delta: int = 0) -> None:
+def _open_home_action(reader: KeyReader, state: TUIState, action: str) -> bool:
+    """Execute a home menu action. Returns False to exit."""
+    if action == "paste":
+        state.modal = InputModal(
+            kind="paste",
+            title="Decode a message",
+            hint="Paste your secret text below and press Enter to crack it.",
+            multiline=True,
+            submit_label="Decode",
+        )
+    elif action == "file":
+        m = InputModal(
+            kind="file",
+            title="Open a file",
+            hint="Type a file path (press Tab to autocomplete).",
+            submit_label="Open",
+        )
+        _update_file_suggestions(m)
+        state.modal = m
+    elif action == "rsa":
+        state.modal = InputModal(
+            kind="rsa",
+            title="Solve RSA numbers",
+            hint="Paste n=..., e=..., c=... (Ctrl+V works for multi-line).",
+            multiline=True,
+            submit_label="Solve",
+        )
+    elif action == "demo":
+        _run_solve(reader, state, DEMO_SAMPLE, label="sample puzzle")
+    elif action == "history":
+        state.view = "history"
+    elif action == "solvers":
+        state.view = "solvers"
+    elif action == "settings":
+        state.prev_view = "home"
+        state.view = "settings"
+    elif action == "quit":
+        return False
+    return True
+
+
+def _adjust_setting(state: TUIState, key: str, delta: int = 0) -> None:
     st = state.settings
     if key == "smartblob_identifier":
         st[key] = not st.get(key, True)
         try:
             from autocrypt import blobidentifier as _bi
             _bi.save_saved(st[key])
-            state.set_toast(f"Smartblob Identifier -> {'ON' if st[key] else 'OFF'} (saved)", "green")
         except Exception:
-            state.set_toast(f"Smartblob Identifier -> {'ON' if st[key] else 'OFF'}", "yellow")
-        return
-    if key == "profile":
+            pass
+        state.set_toast(f"Auto-detect helper: {'On' if st[key] else 'Off'}", "green")
+    elif key == "profile":
         st[key] = _cycle(st.get(key, "flag"), PROFILES, delta or 1)
-        state.set_toast(f"Scoring profile -> {st[key]}", "green")
-        return
-    if key == "timeout" and delta != 0:
+        state.set_toast(f"Now looking for: {PROFILE_LABELS[st[key]]}", "green")
+    elif key == "timeout" and delta != 0:
         st[key] = _cycle(float(st.get(key, 20.0)), TIMEOUT_PRESETS, delta)
-        state.set_toast(f"Timeout -> {st[key]:g}s", "green")
-        return
-    if key == "top" and delta != 0:
-        st[key] = _cycle(int(st.get(key, 5)), TOP_PRESETS, delta)
-        state.set_toast(f"Top-N -> {st[key]}", "green")
-        return
-
-    prompts = {
-        "flag_format": ("Flag Format Regex", "Enter Python regex for flag matching.", st["flag_format"]),
-        "timeout": ("Timeout (seconds)", "Enter a positive number of seconds.", str(st["timeout"])),
-        "top": ("Top-N Results", "Enter nonnegative max candidates to keep.", str(st["top"])),
-        "key": ("Cipher Key", "Enter known key (blank = auto-crack).", st.get("key", "")),
-        "known_plaintext": ("Known-Plaintext Crib", "Enter crib substring (blank clears).", st.get("known_plaintext", "")),
-        "wordlist": ("Wordlist Path", "Enter wordlist file path (blank clears).", st.get("wordlist", "")),
-    }
-    title, hint, cur = prompts[key]
-    val = _prompt_line(reader, title, hint, cur)
-    if val is None:
-        return
-    try:
-        if key == "flag_format":
-            ok, err = ui._valid_regex(val)
-            if not ok:
-                raise ValueError(err)
-            st[key] = val
-            st["flag_format_explicit"] = True
-        elif key == "timeout":
-            v = float(val.strip())
-            if v <= 0:
-                raise ValueError("timeout must be positive")
-            st[key] = v
-        elif key == "top":
-            v = int(val.strip())
-            if v < 0:
-                raise ValueError("top-N must be nonnegative")
-            st[key] = v
-        else:
-            st[key] = val.strip() if key in ("key", "wordlist") else val
-        state.set_toast(f"Updated {key}", "green")
-    except ValueError as exc:
-        state.set_toast(f"Invalid {key}: {exc}", "red", 4.0)
+        state.set_toast(f"Time limit: {st[key]:g}s", "green")
+    elif key == "top" and delta != 0:
+        st[key] = _cycle(int(st.get(key, 10)), TOP_PRESETS, delta)
+        state.set_toast(f"Max answers: {st[key]}", "green")
+    else:
+        meta = {k: (lbl, desc) for k, lbl, desc in SETTING_ITEMS}
+        lbl, desc = meta[key]
+        state.modal = InputModal(
+            kind="setting",
+            title=lbl,
+            hint=desc,
+            value=str(st.get(key, "") or ""),
+            setting_key=key,
+            submit_label="Save",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1186,135 +1296,123 @@ def run_tui(settings: dict | None = None) -> int:
                 if key == "CTRL_C":
                     return 0
 
+                # Modal intercepts input cleanly inside the screen
+                if state.modal is not None:
+                    _handle_modal_key(reader, state, key)
+                    continue
+
+                # Handle mouse clicks on hitboxes
+                if isinstance(key, tuple) and key[0] == "CLICK":
+                    _, mx, my = key
+                    for ry, x0, x1, act in state.hitboxes:
+                        if my == ry and x0 <= mx < x1:
+                            kind, idx = act
+                            if kind == "menu":
+                                state.menu_idx = idx
+                                if not _open_home_action(reader, state, MENU_ITEMS[idx][0]):
+                                    return 0
+                            elif kind == "result":
+                                state.result_idx = idx
+                            elif kind == "setting":
+                                state.settings_idx = idx
+                                _adjust_setting(state, SETTING_ITEMS[idx][0], delta=0)
+                            elif kind == "solver":
+                                state.solver_idx = idx
+                            elif kind == "history":
+                                state.history_idx = idx
+                            break
+                    continue
+
+                # Quick paste from home or results
+                if isinstance(key, tuple) and key[0] == "PASTE":
+                    if key[1].strip():
+                        _run_solve(reader, state, key[1].encode("utf-8"), label="pasted message")
+                    continue
+
                 if state.view == "home":
                     if key in ("UP", "k"):
                         state.menu_idx = (state.menu_idx - 1) % len(MENU_ITEMS)
                     elif key in ("DOWN", "j"):
                         state.menu_idx = (state.menu_idx + 1) % len(MENU_ITEMS)
-                    elif key in ("HOME",):
-                        state.menu_idx = 0
-                    elif key in ("END",):
-                        state.menu_idx = len(MENU_ITEMS) - 1
                     elif key in ("q", "CTRL_D"):
                         return 0
-                    elif key in ("p", "1"):
-                        _action_paste(reader, state, smart=False)
-                    elif key in ("f", "2"):
-                        _action_file(reader, state)
-                    elif key in ("r", "3"):
-                        _action_rsa(reader, state)
-                    elif key in ("m", "7"):
-                        _action_paste(reader, state, smart=True)
-                    elif key in ("/", "5"):
-                        state.view = "solvers"
-                        state.solver_searching = (key == "/")
-                    elif key in ("h", "6"):
-                        state.view = "history"
-                    elif key in ("s", "4"):
-                        state.prev_view = "home"
-                        state.view = "settings"
                     elif key == "ENTER":
-                        action = MENU_ITEMS[state.menu_idx][0]
-                        if action == "paste":
-                            _action_paste(reader, state, smart=False)
-                        elif action == "file":
-                            _action_file(reader, state)
-                        elif action == "rsa":
-                            _action_rsa(reader, state)
-                        elif action == "smart":
-                            _action_paste(reader, state, smart=True)
-                        elif action == "solvers":
-                            state.view = "solvers"
-                            state.solver_searching = False
-                        elif action == "history":
-                            state.view = "history"
-                        elif action == "settings":
-                            state.prev_view = "home"
-                            state.view = "settings"
-                        elif action == "quit":
+                        if not _open_home_action(reader, state, MENU_ITEMS[state.menu_idx][0]):
+                            return 0
+                    elif key in ("1", "2", "3", "4", "5", "6", "7", "8"):
+                        idx = int(key) - 1
+                        state.menu_idx = idx
+                        if not _open_home_action(reader, state, MENU_ITEMS[idx][0]):
                             return 0
 
                 elif state.view == "results":
                     res = state.solve_results or []
                     if key in ("q", "CTRL_D"):
                         return 0
-                    elif key in ("b", "ESC"):
+                    elif key in ("ESC", "b"):
                         state.view = "home"
                     elif key in ("UP", "k") and res:
                         state.result_idx = (state.result_idx - 1) % len(res)
                     elif key in ("DOWN", "j") and res:
                         state.result_idx = (state.result_idx + 1) % len(res)
+                    elif key == "c" and res:
+                        state.set_toast(_copy_to_clipboard(str(res[state.result_idx].get("plaintext", ""))), "green")
+                    elif key == "d":
+                        state.show_details = not state.show_details
                     elif key == "x":
                         state.show_hex = not state.show_hex
-                    elif key == "e":
-                        state.show_explain = not state.show_explain
-                    elif key == "c" and res:
-                        msg = _copy_to_clipboard(str(res[state.result_idx].get("plaintext", "")))
-                        state.set_toast(msg, "green")
                     elif key == "w" and res:
-                        _save_results_interactive(reader, res, state)
+                        state.modal = InputModal(
+                            kind="save",
+                            title="Save answers",
+                            hint="Enter a filename like answer.txt or answer.json.",
+                            value="answer.txt",
+                            submit_label="Save",
+                        )
                     elif key == "r" and res:
                         pt = str(res[state.result_idx].get("plaintext", ""))
                         if pt:
-                            _run_solve(reader, state, pt.encode("utf-8"), label="peeled layer")
-                    elif key == "s":
-                        state.prev_view = "results"
-                        state.view = "settings"
+                            _run_solve(reader, state, pt.encode("utf-8"), label="decoded again")
 
                 elif state.view == "settings":
                     if key in ("q", "CTRL_D"):
                         return 0
-                    elif key in ("b", "ESC"):
+                    elif key in ("ESC", "b"):
                         state.view = state.prev_view if state.prev_view in ("home", "results") else "home"
                     elif key in ("UP", "k"):
                         state.settings_idx = (state.settings_idx - 1) % len(SETTING_ITEMS)
                     elif key in ("DOWN", "j"):
                         state.settings_idx = (state.settings_idx + 1) % len(SETTING_ITEMS)
                     elif key in ("LEFT", "h"):
-                        _edit_setting(reader, state, SETTING_ITEMS[state.settings_idx][0], delta=-1)
+                        _adjust_setting(state, SETTING_ITEMS[state.settings_idx][0], delta=-1)
                     elif key in ("RIGHT", "l"):
-                        _edit_setting(reader, state, SETTING_ITEMS[state.settings_idx][0], delta=1)
+                        _adjust_setting(state, SETTING_ITEMS[state.settings_idx][0], delta=1)
                     elif key in ("ENTER", " "):
-                        _edit_setting(reader, state, SETTING_ITEMS[state.settings_idx][0], delta=0)
+                        _adjust_setting(state, SETTING_ITEMS[state.settings_idx][0], delta=0)
 
                 elif state.view == "solvers":
                     items = state.filtered_solvers()
-                    if state.solver_searching:
-                        if key == "ESC":
+                    if key == "ESC":
+                        if state.solver_query:
                             state.solver_query = ""
-                            state.solver_searching = False
                             state.solver_idx = 0
-                        elif key == "ENTER":
-                            state.solver_searching = False
-                        elif key == "BACKSPACE":
-                            state.solver_query = state.solver_query[:-1]
-                            state.solver_idx = 0
-                        elif len(key) == 1 and key.isprintable():
-                            state.solver_query += key
-                            state.solver_idx = 0
-                    else:
-                        if key in ("q", "CTRL_D"):
-                            return 0
-                        elif key in ("b", "ESC"):
+                        else:
                             state.view = "home"
-                        elif key == "/":
-                            state.solver_searching = True
-                        elif key == "c":
-                            state.solver_query = ""
-                            state.solver_idx = 0
-                        elif key in ("UP", "k") and items:
-                            state.solver_idx = (state.solver_idx - 1) % len(items)
-                        elif key in ("DOWN", "j") and items:
-                            state.solver_idx = (state.solver_idx + 1) % len(items)
-                        elif key == "PGUP" and items:
-                            state.solver_idx = max(0, state.solver_idx - 10)
-                        elif key == "PGDN" and items:
-                            state.solver_idx = min(len(items) - 1, state.solver_idx + 10)
+                    elif key == "BACKSPACE":
+                        state.solver_query = state.solver_query[:-1]
+                        state.solver_idx = 0
+                    elif key == "UP" and items:
+                        state.solver_idx = (state.solver_idx - 1) % len(items)
+                    elif key == "DOWN" and items:
+                        state.solver_idx = (state.solver_idx + 1) % len(items)
+                    elif isinstance(key, str) and len(key) == 1 and key.isprintable():
+                        state.solver_query += key
+                        state.solver_idx = 0
 
                 elif state.view == "history":
                     if key in ("q", "CTRL_D"):
                         return 0
-                    elif key in ("b", "ESC"):
+                    elif key in ("ESC", "b"):
                         state.view = "home"
                     elif key in ("UP", "k") and state.history:
                         state.history_idx = (state.history_idx - 1) % len(state.history)
@@ -1330,10 +1428,6 @@ def run_tui(settings: dict | None = None) -> int:
                         state.solve_notes = rec["notes"]
                         state.result_idx = 0
                         state.view = "results"
-                    elif key == "r" and state.history:
-                        rec = state.history[len(state.history) - 1 - state.history_idx]
-                        _run_solve(reader, state, rec["data"], params=rec["params"],
-                                   label=rec["label"], notes=rec["notes"])
     finally:
         sys.stdout.write(EXIT_ALT)
         sys.stdout.flush()
