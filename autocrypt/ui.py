@@ -13,10 +13,28 @@ import time
 from pathlib import Path
 
 from ._version import __version__ as VERSION
-_ANSI = {"cyan": "\033[36m", "green": "\033[32m", "yellow": "\033[33m",
-         "red": "\033[31m", "dim": "\033[90m", "reset": "\033[0m"}
 
-def _width(): return max(1, shutil.get_terminal_size((80, 24)).columns)
+_ANSI = {
+    "cyan": "\033[36m",
+    "green": "\033[32m",
+    "yellow": "\033[33m",
+    "red": "\033[31m",
+    "magenta": "\033[35m",
+    "blue": "\033[34m",
+    "white": "\033[97m",
+    "dim": "\033[90m",
+    "bold": "\033[1m",
+    "bold_cyan": "\033[1;36m",
+    "bold_green": "\033[1;32m",
+    "bold_yellow": "\033[1;33m",
+    "bold_red": "\033[1;31m",
+    "reset": "\033[0m",
+}
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+def _width():
+    return max(1, shutil.get_terminal_size((80, 24)).columns)
 
 # Set by autocrypt.py from the CLI: None = auto-detect (default), True/False
 # = force on/off (e.g. `--no-color`). `--no-color` and the NO_COLOR env var
@@ -26,63 +44,156 @@ COLOR_ENABLED = None
 def _color_on():
     if COLOR_ENABLED is not None:
         return bool(COLOR_ENABLED)
-    return bool(getattr(sys.stdout, "isatty", lambda: False)()) and "NO_COLOR" not in os.environ
+    if "NO_COLOR" in os.environ:
+        return False
+    if os.environ.get("FORCE_COLOR", "").strip() not in ("", "0"):
+        return True
+    return bool(getattr(sys.stdout, "isatty", lambda: False)())
 
 def paint(text, color):
-    return f"{_ANSI[color]}{text}{_ANSI['reset']}" if _color_on() else str(text)
+    if not _color_on() or color not in _ANSI:
+        return str(text)
+    return f"{_ANSI[color]}{text}{_ANSI['reset']}"
 
-def _safe(text):
+def _strip_ansi(text):
+    return _ANSI_RE.sub("", str(text))
+
+def _vis_len(text):
+    return len(_strip_ansi(text))
+
+def _pad_right(text, width):
+    pad = max(0, width - _vis_len(text))
+    return f"{text}{' ' * pad}"
+
+def _safe(text, encoding=None):
     """Coerce text to something the console can encode; never raise on a
     legacy (e.g. cp1252) terminal even in non-color mode."""
+    enc = encoding or getattr(sys.stdout, "encoding", None) or "utf-8"
     try:
-        return str(text).encode(sys.stdout.encoding or "utf-8", "replace").decode(
-            sys.stdout.encoding or "utf-8")
+        return str(text).encode(enc, "replace").decode(enc)
     except (LookupError, UnicodeEncodeError):
         return str(text)
 
 def _unicode():
-    try: "┌─│└─┘─┐░█".encode(getattr(sys.stdout, "encoding", None) or "utf-8"); return True
-    except (LookupError, UnicodeEncodeError): return False
+    try:
+        "╭╮╰╯─│█░⠋⠙".encode(getattr(sys.stdout, "encoding", None) or "utf-8")
+        return True
+    except (LookupError, UnicodeEncodeError):
+        return False
 
-def _fit(text, width): return text[:max(0, width)]
+def _fit(text, width):
+    width = max(0, width)
+    s = str(text)
+    if "\x1b[" not in s:
+        return s[:width]
+    out, vis, i = [], 0, 0
+    while i < len(s) and vis < width:
+        m = _ANSI_RE.match(s, i)
+        if m:
+            out.append(m.group(0))
+            i = m.end()
+            continue
+        out.append(s[i])
+        vis += 1
+        i += 1
+    if _color_on():
+        out.append(_ANSI["reset"])
+    return "".join(out)
+
+def _glyphs():
+    if _unicode():
+        return {
+            "tl": "╭", "tr": "╮", "bl": "╰", "br": "╯", "h": "─", "v": "│",
+            "full": "█", "empty": "░",
+            "ok": "✔", "warn": "!", "dot": "·", "arrow": "›", "tree": "└─",
+            "spin": ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"),
+        }
+    return {
+        "tl": "+", "tr": "+", "bl": "+", "br": "+", "h": "-", "v": "|",
+        "full": "#", "empty": ".",
+        "ok": "[OK]", "warn": "[!]", "dot": "*", "arrow": ">", "tree": "`-",
+        "spin": ("|", "/", "-", "\\"),
+    }
+
+def _solver_count():
+    try:
+        from autocrypt.core import REGISTRY
+        return len(REGISTRY)
+    except Exception:
+        return 0
 
 def banner(width=None):
     width = max(1, width or _width())
+    g = _glyphs()
+    n_solvers = _solver_count()
+    meta = f"v{VERSION}" + (f" {g['dot']} {n_solvers} solvers" if n_solvers else "")
+    sub = "CTF Crypto Auto-Solver " + g["dot"] + " Best-First Search"
+    if width >= 58 and _unicode():
+        art = [
+            " █████╗ ██╗   ██╗████████╗ ██████╗  ██████╗██████╗ ██╗   ██╗██████╗ ████████╗",
+            "██╔══██╗██║   ██║╚══██╔══╝██╔═══██╗██╔════╝██╔══██╗╚██╗ ██╔╝██╔══██╗╚══██╔══╝",
+            "███████║██║   ██║   ██║   ██║   ██║██║     ██████╔╝ ╚████╔╝ ██████╔╝   ██║   ",
+            "██╔══██║██║   ██║   ██║   ██║   ██║██║     ██╔══██╗  ╚██╔╝  ██╔═══╝    ██║   ",
+            "██║  ██║╚██████╔╝   ██║   ╚██████╔╝╚██████╗██║  ██║   ██║   ██║        ██║   ",
+            "╚═╝  ╚═╝ ╚═════╝    ╚═╝    ╚═════╝  ╚═════╝╚═╝  ╚═╝   ╚═╝   ╚═╝        ╚═╝   ",
+        ]
+        if width < 78:
+            art = [
+                "   ___  __  ____________  ____________  _____  ______",
+                "  / _ |/ / / /_  __/ __ \\/ ___/ _ \\ \\/ / _ \\/_  __/",
+                " / __ / /_/ / / / / /_/ / /__/ , _/\\  / ___/ / /   ",
+                "/_/ |_\\____/ /_/  \\____/\\___/_/|_| /_/_/    /_/    ",
+            ]
+        lines = [paint(_fit(ln, width), "bold_cyan") for ln in art]
+        lines.append(paint(_fit(f" {meta}  {g['h'] * 3}  {sub}", width), "dim"))
+        return "\n".join(lines)
     if width >= 40:
         art = [
-            "  ______               __                 ______   _______  __      __  _______  ________",
-            " /      \\             |  \\               /      \\ |       \\|  \\    /  \\|       \\|        \\",
-            "|  $$$$$$\\ __    __  _| $$_     ______  |  $$$$$$\\| $$$$$$$\\\\$$\\  /  $$| $$$$$$$\\\\$$$$$$$$",
-            "| $$__| $$|  \\  |  \\|   $$ \\   /      \\ | $$   \\$$| $$__| $$ \\$$\\/  $$ | $$__/ $$  | $$",
-            "| $$    $$| $$  | $$ \\$$$$$$  |  $$$$$$\\| $$      | $$    $$  \\$$  $$  | $$    $$  | $$",
-            "| $$$$$$$$| $$  | $$  | $$ __ | $$  | $$| $$   __ | $$$$$$$\\   \\$$$$   | $$$$$$$   | $$",
-            "| $$  | $$| $$__/ $$  | $$|  \\| $$__/ $$| $$__/  \\| $$  | $$   | $$    | $$        | $$",
-            "| $$  | $$ \\$$    $$   \\$$  $$ \\$$    $$ \\$$    $$| $$  | $$   | $$    | $$        | $$",
-            " \\$$   \\$$  \\$$$$$$     \\$$$$   \\$$$$$$   \\$$$$$$  \\$$   \\$$    \\$$     \\$$         \\$$",
+            "   ___  __  ____________  ____________  _____  ______",
+            "  / _ |/ / / /_  __/ __ \\/ ___/ _ \\ \\/ / _ \\/_  __/",
+            " / __ / /_/ / / / / /_/ / /__/ , _/\\  / ___/ / /   ",
+            "/_/ |_\\____/ /_/  \\____/\\___/_/|_| /_/_/    /_/    ",
         ]
-    else:
-        art = ["autocrypt"]
-    tag = f"autocrypt {VERSION}"
-    tag = tag.encode("ascii", "replace").decode("ascii")
-    lines = [_fit(line, width) for line in art]
-    lines.extend(_fit(line, width) for line in textwrap.wrap(tag, width=max(1, width)))
-    return "\n".join(paint(line, "cyan") for line in lines)
+        lines = [paint(_fit(ln, width), "bold_cyan") for ln in art]
+        lines.append(paint(_fit(f" {meta}  --  {sub}", width), "dim"))
+        return "\n".join(lines)
+    return "\n".join([
+        paint(_fit(f"AUTOCRYPT {meta}", width), "bold_cyan"),
+        paint(_fit(sub, width), "dim"),
+    ])
 
 def confidence_bar(value, width=10):
     value = max(0.0, min(1.0, float(value)))
     filled = round(value * width)
-    glyphs = ("█", "░") if _unicode() else ("#", ".")
-    bar = f"[{glyphs[0] * filled}{glyphs[1] * (width - filled)}] {value:.2f}"
-    color = "green" if value >= .75 else "yellow" if value >= .4 else "red"
+    g = _glyphs()
+    bar = f"[{g['full'] * filled}{g['empty'] * (width - filled)}] {value:.2f}"
+    color = "bold_green" if value >= .75 else "yellow" if value >= .4 else "red"
     return paint(bar, color)
 
+def _meter(value, max_value=8.0, width=10):
+    ratio = max(0.0, min(1.0, float(value) / float(max_value or 1.0)))
+    filled = round(ratio * width)
+    g = _glyphs()
+    color = "red" if ratio >= 0.90 else "yellow" if ratio >= 0.65 else "green"
+    return paint(g["full"] * filled, color) + paint(g["empty"] * (width - filled), "dim")
+
 def _wrap_lines(lines, width):
+    width = max(1, width)
     output = []
     for line in lines:
-        if not line:
+        s = str(line)
+        if not s:
             output.append("")
+        elif "\x1b[" in s:
+            if _vis_len(s) <= width:
+                output.append(s)
+            else:
+                # Strip ANSI only when an overlong pre-colored line must wrap,
+                # so escape codes are never sliced mid-sequence.
+                output.extend(textwrap.wrap(_strip_ansi(s), width=width,
+                                            break_long_words=True, break_on_hyphens=False) or [""])
         else:
-            output.extend(textwrap.wrap(str(line), width=max(1, width),
+            output.extend(textwrap.wrap(s, width=width,
                                         break_long_words=True, break_on_hyphens=False) or [""])
     return output
 
@@ -92,34 +203,78 @@ def box(title, lines, width=None, color="cyan"):
     contents = _wrap_lines(lines, inner)
     if width < 6:
         return "\n".join(_fit(s, width) for s in [title, *contents])
-    if _unicode():
-        top, side, bottom = "┌", "│", "└"
-        horiz = "─"
-    else:
-        top, side, bottom = "+", "|", "+"
-        horiz = "-"
-    head = f"{top}{horiz} {title} "
-    head = head + horiz * max(0, width - len(head) - 1) + ("┐" if _unicode() else "+")
-    rows = [head[:width]]
-    rows.extend(f"{side} {line:<{inner}} {side}" for line in contents)
-    rows.append(f"{bottom}{horiz * (width - 2)}" + ("┘" if _unicode() else "+"))
-    return "\n".join(paint(row, color) for row in rows)
+    g = _glyphs()
+    clean_title = _strip_ansi(str(title))
+    max_title = max(0, width - 5)
+    if len(clean_title) > max_title:
+        clean_title = clean_title[:max_title]
+    lead = f"{g['tl']}{g['h']} "
+    tail_len = max(0, width - len(lead) - len(clean_title) - 2)
+    head = (
+        paint(lead, color)
+        + paint(clean_title, "bold" if _color_on() else color)
+        + paint(f" {g['h'] * tail_len}{g['tr']}", color)
+    )
+    side = paint(g["v"], color)
+    rows = [head]
+    for line in contents:
+        rows.append(f"{side} {_pad_right(line, inner)} {side}")
+    rows.append(paint(f"{g['bl']}{g['h'] * (width - 2)}{g['br']}", color))
+    return "\n".join(rows)
+
+def _highlight_flag(text, flag_regex=None):
+    if not _color_on() or not text:
+        return text
+    pat = flag_regex if flag_regex is not None else re.compile(r"\w{1,40}\{[^}\r\n]{1,200}\}")
+    try:
+        return pat.sub(lambda m: paint(m.group(0), "bold_green"), text)
+    except Exception:
+        return text
+
+def _format_chain(chain):
+    s = str(chain)
+    if not _color_on() or " -> " not in s:
+        return s
+    parts = s.split(" -> ")
+    styled = [paint(p, "white") if i == len(parts) - 1 else paint(p, "cyan")
+              for i, p in enumerate(parts)]
+    sep = paint(" -> ", "dim")
+    return sep.join(styled)
+
+def format_timing(ctx, elapsed, budget=None):
+    parts = [f"Elapsed {elapsed:.2f}s" + (f" / {budget:.0f}s" if budget else "")]
+    st = getattr(ctx, "solver_times", None) or {}
+    top_t = [(n, dt) for n, dt in sorted(st.items(), key=lambda kv: -kv[1]) if dt >= 0.01][:4]
+    if top_t:
+        parts.append(" · ".join(f"{n}: {dt:.2f}s" for n, dt in top_t))
+    return paint("  " + "  |  ".join(parts), "dim")
 
 def fingerprint_panel(fp, width=None):
-    encodings = ", ".join(f"{name} {prior:.2f}" for name, prior in fp["hypotheses"]) or "none detected"
-    return box("Fingerprint", [
-        f"Length: {fp['length']} bytes   Entropy: {fp['entropy']:.3f} bits/byte",
-        f"Charset: {fp['charset']}   IC: {fp['ic']:.4f}",
-        "Detected encodings (prior): " + encodings,
-        *(["Tells: " + ", ".join(fp["magic"])] if fp["magic"] else []),
-        *(["Hash hints: " + ", ".join(fp["hashes"])] if fp["hashes"] else []),
-    ], width)
+    width = max(1, width or _width())
+    ent = float(fp.get("entropy", 0.0))
+    ent_bar = _meter(ent, 8.0, 10)
+    lines = [
+        f"{paint('Length :', 'dim')} {fp['length']} bytes   {paint('Charset:', 'dim')} {fp['charset']}",
+        f"{paint('Entropy:', 'dim')} {ent:.3f} b/B {ent_bar}   {paint('IC     :', 'dim')} {fp['ic']:.4f}",
+    ]
+    hyps = fp.get("hypotheses") or []
+    if hyps:
+        lines.append(paint("Detected encodings (prior):", "dim"))
+        for name, prior in hyps[:6]:
+            lines.append(f"  {name:<18} {confidence_bar(prior, 8)}")
+    else:
+        lines.append("Detected encodings (prior): none detected")
+    if fp.get("magic"):
+        lines.append(f"{paint('Tells  :', 'dim')} " + paint(", ".join(fp["magic"]), "yellow"))
+    if fp.get("hashes"):
+        lines.append(f"{paint('Hashes :', 'dim')} " + paint(", ".join(fp["hashes"]), "magenta"))
+    return box("Fingerprint", lines, width, "cyan")
 
 def empty_panel(status, width=None):
     messages = {
         "TIMEOUT": ("Timed out", "Time budget expired before a result was recovered."),
         "TOO_SHORT": ("Input too short to judge", "Not enough text for reliable statistical evidence."),
-        "SOLVER_FAILED": ("Solver failed", "A solver failed or was cut short, so this result is unreliable"),
+        "SOLVER_FAILED": ("Solver failed", "A solver failed or was cut short, so this result is unreliable."),
         "NOT_FOUND": ("No weakness found", "Looks like properly encrypted or random data."),
     }
     title, message = messages.get(status, messages["NOT_FOUND"])
@@ -127,46 +282,55 @@ def empty_panel(status, width=None):
     return box(title, [message], width, color)
 
 def verdict_banner(results):
-    """A one-line headline verdict for the ranked results."""
+    """A compact headline verdict for the ranked results."""
     if not results:
         return ""
     top = results[0]
-    conf = top.get("confidence", 0.0)
+    conf = float(top.get("confidence", 0.0))
     plain = str(top.get("plaintext", "")).strip()
     if top.get("is_flag") and conf >= 0.80:
-        msg = "Flag-like result at rank 1 (confidence {:.2f})".format(conf)
+        msg = f"[OK] Flag-like result at rank 1 (confidence {conf:.2f})"
         if plain and len(plain) <= 200 and "\n" not in plain:
-            return _safe(paint(msg + "\n" + plain, "green"))
-        return _safe(paint(msg, "green"))
+            return _safe(paint(msg, "bold_green") + "\n  " + paint(plain, "green"), "cp1252")
+        return _safe(paint(msg, "bold_green"), "cp1252")
     if conf >= 0.80:
-        return _safe(paint("Best guess at rank 1 (confidence {:.2f})".format(conf), "yellow"))
-    return _safe(paint("Low-confidence candidates only - treat with caution.", "yellow"))
+        return _safe(paint(f"[!] Best guess at rank 1 (confidence {conf:.2f})", "bold_yellow"), "cp1252")
+    return _safe(paint("[!] Low-confidence candidates only - treat with caution.", "yellow"), "cp1252")
 
-def results_panel(results, width=None, preview_boxes=3):
+def results_panel(results, width=None, preview_boxes=3, flag_regex=None):
     width = max(1, width or _width())
+    inner = max(1, width - 4)
     lines, plaintext_boxes = [], []
     for rank, item in enumerate(results, 1):
-        badge = paint(" FLAG", "green") if item.get("is_flag") else ""
-        lines.append(f"#{rank} {confidence_bar(item.get('confidence', 0))}{badge}")
-        lines.extend("  " + part for part in _wrap_lines(
-            ["Chain: " + item.get("chain", "")], max(1, width - 4)))
+        badge = paint(" [FLAG]", "bold_green") if item.get("is_flag") else ""
+        rank_lbl = paint(f"#{rank}", "bold_cyan" if rank == 1 else "dim")
+        lines.append(f"{rank_lbl} {confidence_bar(item.get('confidence', 0), 10)}{badge}")
+        chain = item.get("chain", "")
+        if _vis_len("  Chain: " + chain) <= inner:
+            lines.append("  " + paint("Chain: ", "dim") + _format_chain(chain))
+        else:
+            lines.extend("  " + part for part in _wrap_lines(["Chain: " + chain], max(1, inner - 2)))
         reason = item.get("_reason", "")
         if reason:
             color = ("yellow" if reason.startswith(("LOW CONFIDENCE", "Partial solve:"))
                      else "dim")
-            lines.extend("  " + paint(part, color) for part in _wrap_lines([reason], max(1, width - 4)))
+            lines.extend("  " + paint(part, color) for part in _wrap_lines([reason], max(1, inner - 2)))
         plain = str(item.get("plaintext", ""))
         shown = plain[:2400]
         chunks = _wrap_lines(shown.splitlines() or [""], max(1, width - 6))
+        if item.get("is_flag") and _color_on():
+            chunks = [_highlight_flag(ch, flag_regex) for ch in chunks]
         if len(plain) > len(shown):
-            chunks.append("[preview truncated; save results for full plaintext]")
-        plaintext_boxes.append(box(f"Plaintext #{rank}", chunks, width, "cyan"))
+            chunks.append(paint("[preview truncated; save results for full plaintext]", "dim"))
+        pcolor = "green" if item.get("is_flag") else "cyan"
+        plaintext_boxes.append(box(f"Plaintext #{rank}", chunks, width, pcolor))
     sections = [box(f"Ranked results ({len(results)})", lines, width, "cyan")]
     # By default only preview the top few full plaintexts; the summaries above
     # always list every rank, and "save" writes all of them regardless.
-    sections.extend(plaintext_boxes[:max(1, preview_boxes)])
-    if len(plaintext_boxes) > max(1, preview_boxes):
-        sections.append(paint(f"(... {len(plaintext_boxes) - max(1, preview_boxes)} more plaintexts; "
+    limit = max(1, preview_boxes)
+    sections.extend(plaintext_boxes[:limit])
+    if len(plaintext_boxes) > limit:
+        sections.append(paint(f"(... {len(plaintext_boxes) - limit} more plaintexts; "
                               "use save to write them all)", "dim"))
     # A higher timeout budget can surface additional lower-ranked candidates
     # (best-first search runs more solvers) — never changes the top result.
@@ -175,28 +339,38 @@ def results_panel(results, width=None, preview_boxes=3):
     return "\n".join(sections)
 
 def _valid_regex(pattern):
-    try: re.compile(pattern, re.DOTALL); return True, ""
-    except re.error as exc: return False, str(exc)
+    try:
+        re.compile(pattern, re.DOTALL)
+        return True, ""
+    except re.error as exc:
+        return False, str(exc)
 
 def _tab_completion():
     try:
-        import readline; readline.set_completer(lambda t, s: (lambda m: m[s] if s < len(m) else None)(glob.glob(t + "*"))); readline.parse_and_bind("tab: complete")
-    except (ImportError, AttributeError): pass
+        import readline
+        readline.set_completer(
+            lambda t, s: (lambda m: m[s] if s < len(m) else None)(glob.glob(t + "*"))
+        )
+        readline.parse_and_bind("tab: complete")
+    except (ImportError, AttributeError):
+        pass
 
 def _settings(settings):
+    profiles = ("flag", "token", "readable", "none")
     while True:
         print(box("Settings", [
-            f"1. Flag format: {settings['flag_format']}",
-            f"2. Timeout: {settings['timeout']} seconds",
-            f"3. Top-N: {settings['top']}",
-            f"4. Known-plaintext crib: {settings['known_plaintext'] or '(none)'}",
-            f"5. Wordlist: {settings['wordlist'] or '(none)'}",
-            f"6. Cipher key: {settings['key'] or '(blank = auto-crack)'}",
-            f"7. Smartblob Identifier: {'ON' if settings.get('smartblob_identifier', True) else 'OFF'}",
-            "0. Back",
+            f"{paint('1.', 'bold_cyan')} Flag format         : {settings['flag_format']}",
+            f"{paint('2.', 'bold_cyan')} Timeout             : {settings['timeout']} seconds",
+            f"{paint('3.', 'bold_cyan')} Top-N               : {settings['top']}",
+            f"{paint('4.', 'bold_cyan')} Known-plaintext crib: {settings['known_plaintext'] or paint('(none)', 'dim')}",
+            f"{paint('5.', 'bold_cyan')} Wordlist            : {settings['wordlist'] or paint('(none)', 'dim')}",
+            f"{paint('6.', 'bold_cyan')} Cipher key          : {settings['key'] or paint('(blank = auto-crack)', 'dim')}",
+            f"{paint('7.', 'bold_cyan')} Smartblob Identifier: {paint('ON', 'green') if settings.get('smartblob_identifier', True) else paint('OFF', 'yellow')}",
+            f"{paint('8.', 'bold_cyan')} Scoring profile     : {settings.get('profile', 'flag')}",
+            f"{paint('0.', 'dim')} Back",
         ]))
         try:
-            choice = input("Change setting: ").strip().lower()
+            choice = input(paint("Change setting: ", "cyan")).strip().lower()
         except EOFError:
             return False
         if choice in ("0", "b", "back"):
@@ -235,10 +409,18 @@ def _settings(settings):
                                 f"{'ON' if settings['smartblob_identifier'] else 'OFF'} (saved)", "green"))
                 except Exception:
                     print(paint("Smartblob Identifier toggled (could not persist to disk).", "yellow"))
+            elif choice in ("8", "profile", "p"):
+                cur = settings.get("profile", "flag")
+                nxt = input(f"Profile ({'/'.join(profiles)}) [{cur}]: ").strip().lower()
+                if nxt:
+                    if nxt not in profiles:
+                        raise ValueError(f"choose one of {', '.join(profiles)}")
+                    settings["profile"] = nxt
             else:
-                print(paint("Choose 0–7.", "yellow"))
+                print(paint("Choose 0–8.", "yellow"))
         except (ValueError, EOFError) as exc:
-            if isinstance(exc, EOFError): return False
+            if isinstance(exc, EOFError):
+                return False
             print(paint(f"Invalid value: {exc}", "red"))
 
 _HELP = {
@@ -297,7 +479,7 @@ _HELP.update({
     "braille": ("Braille six-bit encoding", "⠓⠕⠕⠕⠙"),
     "brainfuck": ("Brainfuck interpreter", "+[----->+++<]>++.+."),
     "byte-transforms": ("Byte rol/ror/add/sub transforms", "binary blob; transform guessing"),
-    "bytes-literal": ("Python bytes literal parse", "b'\x48\x69'"),
+    "bytes-literal": ("Python bytes literal parse", "b'\\x48\\x69'"),
     "carved-file": ("Carve an embedded file signature", "header magic + trailer"),
     "chacha20-key": ("ChaCha20 with known key/nonce", "key hex + nonce + ciphertext"),
     "columnar-brute": ("Columnar transposition brute force", "transposed text; key search"),
@@ -332,10 +514,10 @@ _HELP.update({
     "hex-le": ("Little-endian hex bytes", "DE AD BE EF reversed"),
     "hill-2x2": ("Hill cipher 2x2 (key brute-forced)", "ciphertext letters only (even length)"),
     "hill3-crib": ("Hill 3x3 with crib", "9-letter known plaintext"),
-    "hint-caesar": ("Caesar decrypt using an explicit shift marker", "shift=13\nfrperg"),
-    "hint-keystream-xor": ("Keystream XOR using a provided keystream marker", "keystream_hex=0x..\nct=0x.."),
-    "hint-secret-xor": ("Repeating-key XOR using a hint secret marker", "secret_bytes=0x..\nct=0x.."),
-    "hint-vigenere": ("Vigenere decrypt using the key_bytes marker", "key_bytes=0x6c656d6f6e\n(hex ciphertext)"),
+    "hint-caesar": ("Caesar decrypt using an explicit shift marker", "shift=13\\nfrperg"),
+    "hint-keystream-xor": ("Keystream XOR using a provided keystream marker", "keystream_hex=0x..\\nct=0x.."),
+    "hint-secret-xor": ("Repeating-key XOR using a hint secret marker", "secret_bytes=0x..\\nct=0x.."),
+    "hint-vigenere": ("Vigenere decrypt using the key_bytes marker", "key_bytes=0x6c656d6f6e\\n(hex ciphertext)"),
     "html-entities": ("HTML entity decode", "&#72;&#105;"),
     "image-metadata": ("Image EXIF/metadata extraction (flag-like strings found in metadata)", "full PNG/JPEG image"),
     "integer-to-bytes": ("Integer/bigint to bytes", "large decimal int"),
@@ -386,12 +568,20 @@ _HELP.update({
     "zip-archive": ("ZIP archive listing/extract", "PK.. archive bytes"),
 })
 
-def _help():
-    import autocrypt.solvers
+def _help(query=""):
+    import autocrypt.solvers  # noqa: F401
     from autocrypt.core import REGISTRY
-    lines = (f"{x.name}: {d} Example: {e}" for x in REGISTRY
-             for d, e in [_HELP.get(x.name, ("Registered solver.", "unknown ciphertext"))])
-    print(box("Solver help", list(lines), color="cyan"))
+    q = query.strip().lower()
+    items = []
+    for x in sorted(REGISTRY, key=lambda s: s.name.lower()):
+        desc, ex = _HELP.get(x.name, ("Registered solver.", "unknown ciphertext"))
+        if q and q not in x.name.lower() and q not in desc.lower():
+            continue
+        items.append(f"{paint(f'{x.name:<28}', 'cyan')} {desc} {paint(f'(e.g. {ex})', 'dim')}")
+    title = f"Solver help ({len(items)} shown)" if not q else f"Solver help: '{q}' ({len(items)} matches)"
+    if not items:
+        items = [paint("No solvers matched your filter.", "yellow")]
+    print(box(title, items, color="cyan"))
 
 def _save(results):
     try:
@@ -429,17 +619,24 @@ def _solve(data, settings, params=""):
     active = ["starting"]
     stop = threading.Event()
     tty = bool(getattr(sys.stdout, "isatty", lambda: False)())
+    g = _glyphs()
+    budget = float(settings.get("timeout", 20.0))
+    nb = settings.get("node_budget")
 
     def progress(name):
         active[0] = name or "searching"
 
     def animate():
         start = time.monotonic()
-        frames = "|/-\\"
+        frames = g["spin"]
         i = 0
-        while not stop.wait(.12):
-            raw = f" {frames[i % 4]} Solving: {active[0]}  {time.monotonic() - start:5.1f}s"
-            sys.stdout.write("\r" + paint(_fit(raw, _width()), "cyan"))
+        while not stop.wait(0.10):
+            elapsed = time.monotonic() - start
+            tail = f"budget {nb} nodes" if nb else f"{elapsed:4.1f}s / {budget:.0f}s"
+            raw = f" {frames[i % len(frames)]} Solving: {active[0]}  ({tail})"
+            line = _fit(raw, _width())
+            prefix = "\r\033[2K" if _color_on() else "\r"
+            sys.stdout.write(prefix + paint(line, "cyan"))
             sys.stdout.flush()
             i += 1
 
@@ -465,6 +662,7 @@ def _solve(data, settings, params=""):
             wordlist_path=settings["wordlist"], params=params,
             progress_callback=progress, flag_format_explicit=settings["flag_format_explicit"],
             key=settings.get("key", ""),
+            profile=settings.get("profile", "flag"),
             node_budget=settings.get("node_budget"),
             smartblob=(settings.get("smartblob_identifier") if _use_inmem else None),
             smartblob_source=("ui settings" if _use_inmem else ""),
@@ -474,7 +672,8 @@ def _solve(data, settings, params=""):
         if thread:
             stop.set()
             thread.join()
-            sys.stdout.write("\r" + " " * _width() + "\r")
+            clear = "\r\033[2K" if _color_on() else ("\r" + " " * _width() + "\r")
+            sys.stdout.write(clear)
             sys.stdout.flush()
 
 def _show(data, settings, params=""):
@@ -485,10 +684,17 @@ def _show(data, settings, params=""):
     verdict = verdict_banner(results)
     if verdict:
         print(verdict)
-    print("\n".join(paint("Finding: " + f, "yellow") for f in dict.fromkeys(ctx.findings)))
-    print("\n".join(paint("Solver failure: " + f, "red") for f in dict.fromkeys(ctx.failures)))
+    for f in dict.fromkeys(ctx.findings):
+        print(paint("  Finding: " + f, "yellow"))
+    for f in dict.fromkeys(ctx.failures):
+        print(paint("  Solver failure: " + f, "red"))
     if results:
-        print(results_panel(results))
+        flag_re = None
+        try:
+            flag_re = re.compile(settings["flag_format"], re.DOTALL)
+        except re.error:
+            pass
+        print(results_panel(results, flag_regex=flag_re))
         # Phase 7: for RSA recoveries, also show the raw bytes as hex/byte
         # counts so non-printable or binary plaintexts are still inspectable.
         for r in results:
@@ -502,7 +708,7 @@ def _show(data, settings, params=""):
                     print(paint(f"  RSA bytes ({len(raw)}): {raw.hex()}", "dim"))
     else:
         print(empty_panel(results.status))
-    print(paint(f"Solved in {_elapsed:.1f}s (budget {settings['timeout']:.0f}s).", "dim"))
+    print(format_timing(ctx, _elapsed, settings["timeout"]))
     return results
 
 def _paste():
@@ -511,15 +717,15 @@ def _paste():
     while True:
         try:
             line = input()
-        except EOFError: break
-        if not line: break
+        except EOFError:
+            break
+        if not line:
+            break
         lines.append(line)
     return "\n".join(lines).encode("utf-8")
 
 def _rsa_num(prompt, required):
-    """Read one RSA numeric field as a decimal string. Auto-detects hex: a
-    value is hex if it starts with 0x or contains any [a-f] hex digit (decimal
-    cannot contain those); otherwise it is taken as decimal."""
+    """Read one RSA numeric field as a decimal string. Auto-detects hex."""
     while True:
         v = input(prompt).strip().replace(" ", "").replace("_", "")
         if not v:
@@ -567,10 +773,7 @@ def _rsa_value_to_decimal(v):
 
 def _parse_rsa_spec(text):
     """Parse n/e/c/p/q/d key=value pairs from multi-line / comma / semicolon
-    text (labels may be separated by '=' or ':'; keys are case-insensitive and
-    common aliases like modulus/exponent/ciphertext/priv are accepted).
-    Returns (fields, unrecognized): fields maps each key to its decimal-string
-    value; unrecognized lists the lines that could not be parsed."""
+    text. Returns (fields, unrecognized)."""
     fields = {}
     unknown = []
     for raw in re.split(r"[\n,;]+", text):
@@ -595,10 +798,7 @@ def _parse_rsa_spec(text):
 
 
 def _rsa_input():
-    """Phase 7 RSA mode: paste a labeled spec (multi-line or comma-separated:
-    n=..., e=..., c=..., optional p=..., q=..., d=...). Missing required fields
-    are prompted for individually; hex is auto-detected. Returns (spec, data)
-    where data == spec.encode(), or (None, None) on an empty input (cancel)."""
+    """Phase 7 RSA mode: paste a labeled spec (multi-line or comma-separated)."""
     print(paint(
         "RSA mode — paste parameters as n=..., e=..., c=... lines "
         "(optional p=..., q=..., d=...). Finish with a blank line.", "dim"))
@@ -619,7 +819,6 @@ def _rsa_input():
     for u in unknown:
         print(paint(f"Unrecognized/unusable line (skipped): {u!r}", "red"))
 
-    # Required: n and c; and at least one of e or d.
     if "n" not in fields:
         v = _rsa_num("n: ", True)
         if v:
@@ -636,7 +835,6 @@ def _rsa_input():
             print(paint("Need either e or d to decrypt.", "red"))
             return None, None
 
-    # Optional p/q/d — only prompt for ones not already pasted.
     if "p" not in fields:
         v = _rsa_num("p: (blank to skip) ", False)
         if v:
@@ -657,9 +855,9 @@ def _rsa_input():
 
 def _post_solve(results, settings):
     while True:
-        print(paint("What next? [1] solve  [2] re-run top  [3] save  [4] settings  [5] quit", "dim"))
+        print(paint("Next: [1] solve  [2] re-run top  [3] save  [4] settings  [5] quit", "dim"))
         try:
-            choice = input("> ").strip().lower()
+            choice = input(paint("> ", "bold_cyan")).strip().lower()
         except EOFError:
             return "quit"
         if choice in ("1", "s", "solve"):
@@ -676,6 +874,18 @@ def _post_solve(results, settings):
         else:
             print(paint("Choose 1–5.", "yellow"))
 
+def _status_line(settings):
+    g = _glyphs()
+    sep = f" {g['dot']} "
+    parts = [
+        f"timeout {settings['timeout']:g}s",
+        f"top {settings['top']}",
+        f"profile {settings.get('profile', 'flag')}",
+        f"key {settings['key'] or 'auto'}",
+        f"smartblob {'ON' if settings.get('smartblob_identifier', True) else 'OFF'}",
+    ]
+    return paint("  " + sep.join(parts), "dim")
+
 def interactive():
     if os.name == "nt":
         try:
@@ -684,9 +894,18 @@ def interactive():
             colorama.just_fix_windows_console()
         except (ImportError, AttributeError):
             pass
-    settings = {"flag_format": r"\w{1,40}\{.*?\}", "flag_format_explicit": False, "timeout": 20.0,
-                "top": 5, "known_plaintext": "", "wordlist": "", "key": "",
-                "node_budget": None, "smartblob_identifier": True}
+    settings = {
+        "flag_format": r"\w{1,40}\{.*?\}",
+        "flag_format_explicit": False,
+        "timeout": 20.0,
+        "top": 5,
+        "known_plaintext": "",
+        "wordlist": "",
+        "key": "",
+        "profile": "flag",
+        "node_budget": None,
+        "smartblob_identifier": True,
+    }
     # Phase 7: persist the Smartblob Identifier switch across runs.
     try:
         from autocrypt import blobidentifier as _bi
@@ -699,11 +918,15 @@ def interactive():
     print(banner())
     _tab_completion()
     while True:
+        print(_status_line(settings))
         print(box("Main menu", [
-            "1. Paste ciphertext", "2. Load from file", "3. RSA mode (paste n,e,c)",
-            "4. Settings", "5. Help", "6. Quit", "7. Smart search (node budget)"]))
+            f"{paint('[1/p]', 'bold_cyan')} Paste ciphertext         {paint('[4/s]', 'bold_cyan')} Settings",
+            f"{paint('[2/f]', 'bold_cyan')} Load from file           {paint('[5/h]', 'bold_cyan')} Solver help / search",
+            f"{paint('[3/r]', 'bold_cyan')} RSA mode (n, e, c)       {paint('[6/q]', 'bold_cyan')} Quit",
+            f"{paint('[7/m]', 'bold_cyan')} Smart search (node budget)",
+        ]))
         try:
-            choice = input("Select 1–7 (or a letter): ").strip().lower()
+            choice = input(paint("Select 1–7 (or letter): ", "cyan")).strip().lower()
         except EOFError:
             return 0
         except KeyboardInterrupt:
@@ -718,12 +941,7 @@ def interactive():
             params = ""
             if choice in ("1", "p"):
                 data = _paste()
-                # Normal paste must not inherit a leftover smart node-budget from
-                # a prior "7. Smart search" run (it would silently change
-                # termination and results).
                 settings["node_budget"] = None
-                # Phase 5: optional cipher key (blank = auto-crack). Persists in
-                # settings until changed, so it can also be set via the menu.
                 try:
                     key_in = input("Optional cipher key (blank = auto-crack): ").strip()
                     if key_in:
@@ -754,14 +972,15 @@ def interactive():
                     return 0
                 continue
             elif choice in ("5", "h"):
-                _help()
+                try:
+                    q = input(paint("Filter solvers (blank = all): ", "dim")).strip()
+                except EOFError:
+                    q = ""
+                _help(q)
                 continue
             elif choice in ("6", "q"):
                 return 0
             elif choice in ("7", "m"):
-                # Phase 6 smart search: node-budget-preset, deterministic across
-                # -j1/-j4. Prompt for the budget (blank = 2500) and — like the
-                # normal-solve path — an optional cipher key (blank = auto-crack).
                 try:
                     nb = input("Node budget (iterations; blank = 2500): ").strip()
                 except EOFError:

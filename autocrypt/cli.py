@@ -339,34 +339,49 @@ def run_identify(files) -> int:
     (it is a debugging tool). Identifies one or more blobs and clusters
     identical-construction members by group key."""
     from autocrypt import blobidentifier as bi
+    import autocrypt.ui as ui
     paths = [f for f in files if f != "-"]
     if not paths:
         data = sys.stdin.buffer.read()
         idr = bi.identify(data)
-        print("Blob identity:")
-        print(f"  family   : {idr['family']}")
-        print(f"  group_key: {idr['group_key']}")
-        print(f"  shape    : {idr['signature']['shape']}")
-        print(f"  digest   : sha256:{idr['signature']['sha256_prefix']} "
-              f"({idr['signature']['length']} bytes)")
-        print(f"  unwrap   : {' -> '.join(idr['unwrap_chain']) or '(none)'}")
+        lines = [
+            f"{ui.paint('family   :', 'dim')} {ui.paint(idr['family'], 'cyan')}",
+            f"{ui.paint('group_key:', 'dim')} {idr['group_key']}",
+            f"{ui.paint('shape    :', 'dim')} {idr['signature']['shape']}",
+            f"{ui.paint('digest   :', 'dim')} sha256:{idr['signature']['sha256_prefix']} "
+            f"({idr['signature']['length']} bytes)",
+            f"{ui.paint('unwrap   :', 'dim')} {' -> '.join(idr['unwrap_chain']) or '(none)'}",
+        ]
+        if ui._color_on():
+            print(ui.box("Blob identity", lines, color="cyan"))
+        else:
+            print("Blob identity:")
+            for ln in lines:
+                print(f"  {ln}")
         return 0
     rep = bi.identify_many(paths)
     for err in rep["errors"]:
-        print(f"autocrypt: skipped {err}", file=sys.stderr)
-    print(f"Identified {len(rep['items'])} blob(s), {len(rep['groups'])} group(s):")
+        print(ui.paint(f"autocrypt: skipped {err}", "yellow"), file=sys.stderr)
+    print(ui.paint(f"Identified {len(rep['items'])} blob(s), {len(rep['groups'])} group(s):", "bold"))
     for gk, members in sorted(rep["groups"].items()):
-        print(f"\n  group {gk!r} ({len(members)} member(s))")
+        print(f"\n  {ui.paint('group', 'dim')} {ui.paint(repr(gk), 'cyan')} ({len(members)} member(s))")
         for m in members:
             print(f"      {m}")
     for r in rep["items"]:
-        print(f"\n{r['path']}:")
-        print(f"  family   : {r['family']}")
-        print(f"  group_key: {r['group_key']}")
-        print(f"  shape    : {r['signature']['shape']}")
-        print(f"  digest   : sha256:{r['signature']['sha256_prefix']} "
-              f"({r['signature']['length']} bytes)")
-        print(f"  unwrap   : {' -> '.join(r['unwrap_chain']) or '(none)'}")
+        lines = [
+            f"{ui.paint('family   :', 'dim')} {ui.paint(r['family'], 'cyan')}",
+            f"{ui.paint('group_key:', 'dim')} {r['group_key']}",
+            f"{ui.paint('shape    :', 'dim')} {r['signature']['shape']}",
+            f"{ui.paint('digest   :', 'dim')} sha256:{r['signature']['sha256_prefix']} "
+            f"({r['signature']['length']} bytes)",
+            f"{ui.paint('unwrap   :', 'dim')} {' -> '.join(r['unwrap_chain']) or '(none)'}",
+        ]
+        if ui._color_on():
+            print("\n" + ui.box(str(r["path"]), lines, color="cyan"))
+        else:
+            print(f"\n{r['path']}:")
+            for ln in lines:
+                print(f"  {ln}")
     return 1 if not rep["items"] else 0
 
 
@@ -399,11 +414,12 @@ def main(argv=None):
         ui.COLOR_ENABLED = False
     if args.replay:
         # --replay: rerun every logged failure and report which now decode.
+        import autocrypt.ui as ui
         rpath = args.failures or DEFAULT_FILE
         entries = list(_iter_failures(rpath))
         total = len(entries)
         passed = still_failed = bad = 0
-        print(f"Replay: {total} logged failure(s) from {rpath}")
+        print(ui.paint(f"Replay: {total} logged failure(s) from {rpath}", "bold_cyan"))
         for i, rec in enumerate(entries, 1):
             try:
                 import base64 as _b64
@@ -419,7 +435,7 @@ def main(argv=None):
                 strict_r = bool(rec.get("strict", False))
             except Exception:
                 bad += 1
-                print(f"[ERR ] #{i}: unusable record (bad input/fields)")
+                print(f"{ui.paint('[ERR ]', 'bold_red')} #{i}: unusable record (bad input/fields)")
                 continue
             try:
                 _fp, _res, _ctx = solve_data(
@@ -430,19 +446,20 @@ def main(argv=None):
                     failure_log_path=None)
             except Exception as exc:
                 bad += 1
-                print(f"[ERR ] #{i}: exception {type(exc).__name__}: {exc}")
+                print(f"{ui.paint('[ERR ]', 'bold_red')} #{i}: exception {type(exc).__name__}: {exc}")
                 continue
             if getattr(_ctx, "decoded", False) and _res:
                 passed += 1
                 top = _res[0]
                 txt = str(top.get("plaintext") or "")[:120]
-                print(f"[PASS] #{i}: {top['chain']} "
+                print(f"{ui.paint('[PASS]', 'bold_green')} #{i}: {ui._format_chain(top['chain'])} "
                       f"({float(top['confidence']):.2f}) {txt!r}")
             else:
                 still_failed += 1
-                print(f"[FAIL] #{i}: still undecoded (status={_res.status})")
-        print(f"\nReplay result: {passed} now pass, {still_failed} still fail, "
-              f"{bad} unusable record(s), {total} total.")
+                print(f"{ui.paint('[FAIL]', 'yellow')} #{i}: still undecoded (status={_res.status})")
+        print(f"\nReplay result: {ui.paint(f'{passed} now pass', 'green')}, "
+              f"{ui.paint(f'{still_failed} still fail', 'yellow' if still_failed else 'dim')}, "
+              f"{ui.paint(f'{bad} unusable record(s)', 'red' if bad else 'dim')}, {total} total.")
         return 1 if bad else 0
     try:
         flag_regex = re.compile(args.flag_format, re.DOTALL)
@@ -523,25 +540,32 @@ def main(argv=None):
         print(json.dumps(payload, ensure_ascii=False))
         return 3 if ctx.strict and ctx.strict_failed else 0
 
-    print(f"Fingerprint: {fp['length']} bytes, entropy {fp['entropy']:.3f} bits/byte, "
-          f"charset={fp['charset']}, IC={fp['ic']:.4f}")
-    if fp["magic"]:
-        print("Magic/tells: " + ", ".join(fp["magic"]))
-    if fp["hashes"]:
-        print("Hash-like fingerprint: " + ", ".join(fp["hashes"]))
-    if fp["hypotheses"]:
-        print("Encoding hypotheses (prior):")
-        for name, prior in fp["hypotheses"]:
-            print(f"  {name}: {prior:.2f}")
+    import autocrypt.ui as ui
+    _elapsed = time.monotonic() - ctx.search_t0
+    if ui._color_on():
+        print(ui.fingerprint_panel(fp))
+    else:
+        print(f"Fingerprint: {fp['length']} bytes, entropy {fp['entropy']:.3f} bits/byte, "
+              f"charset={fp['charset']}, IC={fp['ic']:.4f}")
+        if fp["magic"]:
+            print("Magic/tells: " + ", ".join(fp["magic"]))
+        if fp["hashes"]:
+            print("Hash-like fingerprint: " + ", ".join(fp["hashes"]))
+        if fp["hypotheses"]:
+            print("Encoding hypotheses (prior):")
+            for name, prior in fp["hypotheses"]:
+                print(f"  {name}: {prior:.2f}")
     for finding in notes:
-        print("Challenge: " + finding)
+        print(ui.paint("Challenge: " + finding, "yellow"))
     for finding in dict.fromkeys(ctx.findings):
-        print("Finding: " + finding)
+        print(ui.paint("Finding: " + finding, "yellow"))
     for failure in dict.fromkeys(ctx.failures):
-        print("Solver failure: " + failure)
+        print(ui.paint("Solver failure: " + failure, "red"))
 
     if not results:
-        if results.status == "TIMEOUT":
+        if ui._color_on():
+            print(ui.empty_panel(results.status))
+        elif results.status == "TIMEOUT":
             print("Timed out. No result was recovered within the time budget.")
         elif results.status == "TOO_SHORT":
             print("Input too short to judge. No result was recovered.")
@@ -549,28 +573,55 @@ def main(argv=None):
             print("A solver failed or was cut short, so this result is unreliable")
         else:
             print("No weakness found. Looks like properly encrypted or random data.")
+        if ui._color_on():
+            print(ui.format_timing(ctx, _elapsed, args.timeout))
         return 3 if ctx.strict and ctx.strict_failed else 0
-    print("\nRanked results:")
+
+    if ui._color_on():
+        verdict = ui.verdict_banner(results)
+        if verdict:
+            print(verdict)
+    print(ui.paint("\nRanked results:", "bold"))
+    g = ui._glyphs()
     for i, result in enumerate(results, 1):
         reason = result["_reason"]
         is_flag = result.get("is_flag", False)
-        if is_flag:
-            label = " *** FLAG ***"
-        elif reason.startswith("LOW CONFIDENCE"):
-            label = " LOW CONFIDENCE"
+        if ui._color_on():
+            rank_tag = ui.paint(f"{i}.", "bold_cyan" if i == 1 else "dim")
+            print(f"\n{rank_tag} {ui._format_chain(result['chain'])}")
         else:
-            label = ""
-        print(f"\n{i}. {result['chain']}")
+            print(f"\n{i}. {result['chain']}")
         if args.explain:
             from autocrypt.explain import explain_chain
             for _line in explain_chain(result["chain"]):
-                print(f"     └ {_line}")
-        if is_flag:
-            print(f"   Confidence: {result['confidence']:.2f}{label}")
+                print(f"     {ui.paint(g['tree'], 'dim')} {ui.paint(_line, 'dim')}")
+        if ui._color_on():
+            badge = ui.paint(" [FLAG]", "bold_green") if is_flag else (
+                ui.paint(" LOW CONFIDENCE", "yellow") if reason.startswith("LOW CONFIDENCE") else ""
+            )
+            bar = ui.confidence_bar(result["confidence"], 10)
+            if is_flag:
+                print(f"   Confidence: {bar}{badge}")
+            else:
+                print(f"   Confidence: {bar}{badge} {ui.paint('— ' + reason, 'dim')}")
+            pt = ui._highlight_flag(result["plaintext"], flag_regex) if is_flag else result["plaintext"]
+            print(ui.paint("   Plaintext:", "dim"))
+            print(pt)
         else:
-            print(f"   Confidence: {result['confidence']:.2f}{label} — {reason}")
-        print("   Plaintext:")
-        print(result["plaintext"])
+            if is_flag:
+                label = " *** FLAG ***"
+            elif reason.startswith("LOW CONFIDENCE"):
+                label = " LOW CONFIDENCE"
+            else:
+                label = ""
+            if is_flag:
+                print(f"   Confidence: {result['confidence']:.2f}{label}")
+            else:
+                print(f"   Confidence: {result['confidence']:.2f}{label} — {reason}")
+            print("   Plaintext:")
+            print(result["plaintext"])
+    if ui._color_on():
+        print("\n" + ui.format_timing(ctx, _elapsed, args.timeout))
     return 3 if ctx.strict and ctx.strict_failed else 0
 
 

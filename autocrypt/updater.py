@@ -49,19 +49,32 @@ def _run(cmd, cwd=None):
 
 
 def _print_whats_new(root: Path):
-    """Print the newest changelog section from ``LOGS.md`` after an update.
+    """Print the newest release section from ``CHANGELOG.md`` (or ``LOGS.md``).
 
-    LOGS.md appends one section per release, so the newest notes are at the
-    end. If the file is missing/unreadable, stay silent (the version delta is
-    still reported).
+    ``CHANGELOG.md`` is newest-first (top ``## `` section). Falls back to
+    ``LOGS.md`` if ``CHANGELOG.md`` is absent or unreadable.
     """
+    try:
+        txt = (root / "CHANGELOG.md").read_text(encoding="utf-8", errors="ignore")
+        lines = txt.splitlines()
+        headings = [i for i, ln in enumerate(lines) if ln.startswith("## ")]
+        if headings:
+            start = headings[0]
+            end = headings[1] if len(headings) > 1 else len(lines)
+            section = "\n".join(lines[start:end]).strip()
+            if section:
+                print("autocrypt: what's new (CHANGELOG.md):")
+                print(section[:1200])
+                return
+    except OSError:
+        pass
     try:
         txt = (root / "LOGS.md").read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return
     lines = txt.splitlines()
     markers = [i for i, ln in enumerate(lines)
-               if ln.startswith("- S40.") or ln.startswith("## Session")]
+               if ln.startswith("## ") or ln.startswith("- S40.")]
     start = markers[-1] if markers else max(0, len(lines) - 12)
     section = "\n".join(lines[start:]).strip()
     if not section:
@@ -70,15 +83,30 @@ def _print_whats_new(root: Path):
     print(section[:1200])
 
 
-def current_version():
+def _read_version_file(root: Path | None = None):
+    """Read ``__version__`` directly from ``autocrypt/_version.py`` on disk."""
+    candidates = []
+    if root is not None:
+        candidates.append(root / "autocrypt" / "_version.py")
+    candidates.append(Path(__file__).resolve().parent / "_version.py")
+    for path in candidates:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        m = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', text)
+        if m:
+            return m.group(1)
+    return None
+
+
+def current_version(root: Path | None = None):
+    ver = _read_version_file(root)
+    if ver:
+        return ver
     try:
         from importlib.metadata import version
         return version("autocrypt")
-    except Exception:
-        pass
-    try:
-        from autocrypt._version import __version__
-        return __version__
     except Exception:
         return None
 
@@ -152,7 +180,7 @@ def _update_git(root: Path):
         print(f"autocrypt: remote branch 'origin/{branch}' not found after fetch.",
               file=sys.stderr)
         return 1
-    old = current_version() or head[:7]
+    old = current_version(root) or head[:7]
     if head == up:
         # Already at the latest remote commit, but a NON-editable install may
         # still be running stale code (or be missing packaged data) if it was
@@ -179,7 +207,7 @@ def _update_git(root: Path):
         print("autocrypt: code updated but reinstall failed; run "
               "'pip install --upgrade .' from the repo to finish.", file=sys.stderr)
         return 1
-    print(f"autocrypt: updated from {old} -> {current_version() or up[:7]}.")
+    print(f"autocrypt: updated from {old} -> {current_version(root) or up[:7]}.")
     _print_whats_new(root)
     return 0
 
