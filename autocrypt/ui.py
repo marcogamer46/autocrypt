@@ -272,14 +272,24 @@ def fingerprint_panel(fp, width=None):
 
 def empty_panel(status, width=None):
     messages = {
-        "TIMEOUT": ("Timed out", "Time budget expired before a result was recovered."),
-        "TOO_SHORT": ("Input too short to judge", "Not enough text for reliable statistical evidence."),
-        "SOLVER_FAILED": ("Solver failed", "A solver failed or was cut short, so this result is unreliable."),
-        "NOT_FOUND": ("No weakness found", "Looks like properly encrypted or random data."),
+        "TIMEOUT": ("Timed out", [
+            "Time budget expired before a result was recovered.",
+            "Tip: raise Timeout in Settings (option 4) and try again.",
+        ]),
+        "TOO_SHORT": ("Input too short to judge", [
+            "Not enough text for reliable statistical evidence.",
+        ]),
+        "SOLVER_FAILED": ("Solver failed", [
+            "A solver failed or was cut short, so this result is unreliable.",
+        ]),
+        "NOT_FOUND": ("No weakness found", [
+            "Looks like properly encrypted or random data.",
+            "Tip: if you know a key or crib, add it in Settings (option 4).",
+        ]),
     }
-    title, message = messages.get(status, messages["NOT_FOUND"])
+    title, lines = messages.get(status, messages["NOT_FOUND"])
     color = "yellow" if status in ("TIMEOUT", "TOO_SHORT", "SOLVER_FAILED") else "green"
-    return box(title, [message], width, color)
+    return box(title, lines, width, color)
 
 def verdict_banner(results):
     """A compact headline verdict for the ranked results."""
@@ -853,9 +863,87 @@ def _rsa_input():
     spec = ",".join(f"{k}={fields[k]}" for k in ("n", "e", "c", "p", "q", "d") if k in fields)
     return spec, spec.encode()
 
+_DEMO_SAMPLE = b"NjE2MzYxNjQ2NTZkNzk3YjY2NzI2OTY1NmU2NDZjNzk1ZjZkNmY2NDY1NWY2ZjZiN2Q="
+
+
+def _copy_text(text):
+    """Best-effort clipboard copy via OSC 52 plus native clipboard tools."""
+    import base64
+    import subprocess
+    data = str(text).encode("utf-8", "replace")
+    b64 = base64.b64encode(data).decode("ascii")
+    if len(b64) < 60_000 and getattr(sys.stdout, "isatty", lambda: False)():
+        try:
+            sys.stdout.write(f"\033]52;c;{b64}\a")
+            sys.stdout.flush()
+        except OSError:
+            pass
+    for cmd in (["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"],
+                ["xsel", "--clipboard", "--input"], ["clip"]):
+        if shutil.which(cmd[0]):
+            try:
+                subprocess.run(cmd, input=data, check=True, timeout=2,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return f"Copied to clipboard ({cmd[0]})."
+            except Exception:
+                continue
+    return "Sent clipboard copy sequence (OSC 52)."
+
+
+def _print_hex_preview(text, width=None):
+    data = str(text).encode("utf-8", "replace")
+    bpr = 16 if (width or _width()) >= 72 else 8
+    rows = []
+    for off in range(0, min(len(data), bpr * 24), bpr):
+        chunk = data[off:off + bpr]
+        hx = " ".join(f"{b:02x}" for b in chunk)
+        asc = "".join(chr(b) if 32 <= b < 127 else "." for b in chunk)
+        rows.append(f"{paint(f'{off:04x}', 'dim')}  {hx:<{bpr * 3 - 1}}  {paint(asc, 'cyan')}")
+    if len(data) > bpr * 24:
+        rows.append(paint(f"... ({len(data) - bpr * 24} more bytes)", "dim"))
+    print(box(f"Hex preview ({len(data)} bytes)", rows or ["(empty)"], width, "cyan"))
+
+
+def _print_explain(chain, width=None):
+    g = _glyphs()
+    try:
+        from autocrypt.explain import explain_chain
+        steps = list(explain_chain(chain))
+    except Exception:
+        steps = []
+    if not steps:
+        steps = ["No step-by-step explanation available for this chain."]
+    lines = [paint("Chain: ", "dim") + _format_chain(chain)]
+    lines.extend(f"  {paint(g['tree'], 'dim')} {s}" for s in steps)
+    print(box("How it was solved", lines, width, "cyan"))
+
+
+def _print_history(history, width=None):
+    if not history:
+        print(box("Recent solves", [paint("No solves yet in this session.", "dim")], width, "cyan"))
+        return
+    g = _glyphs()
+    lines = []
+    for i, rec in enumerate(reversed(history[-10:]), 1):
+        tag = paint("[FLAG]", "bold_green") if rec["is_flag"] else paint(f"[{rec['status']}]", "cyan")
+        lines.append(f"{paint(f'{i}.', 'dim')} {rec['time']}  {tag}  {rec['preview']}  "
+                     + paint(f"({rec['elapsed']:.2f}s)", "dim"))
+        if rec.get("chain"):
+            lines.append(paint(f"     {g['tree']} {rec['chain']}", "dim"))
+    print(box(f"Recent solves ({len(history)})", lines, width, "cyan"))
+
+
+def _looks_like_rsa(text):
+    fields, _ = _parse_rsa_spec(text)
+    if "n" in fields and "c" in fields and ("e" in fields or "d" in fields):
+        return ",".join(f"{k}={fields[k]}" for k in ("n", "e", "c", "p", "q", "d") if k in fields)
+    return ""
+
+
 def _post_solve(results, settings):
     while True:
-        print(paint("Next: [1] solve  [2] re-run top  [3] save  [4] settings  [5] quit", "dim"))
+        print(paint("Next: [1] solve  [2] re-run top  [3] save  [4] settings  [5] quit  "
+                    "[c] copy  [e] explain  [x] hex", "dim"))
         try:
             choice = input(paint("> ", "bold_cyan")).strip().lower()
         except EOFError:
@@ -866,13 +954,28 @@ def _post_solve(results, settings):
             return ("rerun", results[0]["plaintext"].encode("utf-8")) if results else "menu"
         if choice in ("3", "w", "save"):
             _save(results)
-        elif choice in ("4", "c", "settings"):
+        elif choice in ("4", "settings"):
             if not _settings(settings):
                 return "quit"
         elif choice in ("5", "q", "quit"):
             return "quit"
+        elif choice in ("c", "copy"):
+            if results:
+                print(paint(_copy_text(results[0]["plaintext"]), "green"))
+            else:
+                print(paint("Nothing to copy.", "yellow"))
+        elif choice in ("e", "explain"):
+            if results:
+                _print_explain(results[0].get("chain", ""))
+            else:
+                print(paint("No result to explain.", "yellow"))
+        elif choice in ("x", "hex"):
+            if results:
+                _print_hex_preview(results[0]["plaintext"])
+            else:
+                print(paint("No result to inspect.", "yellow"))
         else:
-            print(paint("Choose 1–5.", "yellow"))
+            print(paint("Choose 1–5, or c/e/x.", "yellow"))
 
 def _status_line(settings):
     g = _glyphs()
@@ -887,15 +990,7 @@ def _status_line(settings):
     return paint("  " + sep.join(parts), "dim")
 
 def interactive(force_tui=None):
-    use_tui = force_tui
-    if use_tui is None:
-        use_tui = (
-            os.environ.get("AUTOCRYPT_CLASSIC_UI") != "1"
-            and os.environ.get("TERM", "").lower() != "dumb"
-            and bool(getattr(sys.stdin, "isatty", lambda: False)())
-            and bool(getattr(sys.stdout, "isatty", lambda: False)())
-        )
-    if use_tui:
+    if force_tui:
         from autocrypt.tui import run_tui
         return run_tui()
     if os.name == "nt":
@@ -926,6 +1021,8 @@ def interactive(force_tui=None):
     except Exception:
         pass
     last = {}
+    history = []
+    first_menu = True
     print(banner())
     _tab_completion()
     while True:
@@ -934,10 +1031,13 @@ def interactive(force_tui=None):
             f"{paint('[1/p]', 'bold_cyan')} Paste ciphertext         {paint('[4/s]', 'bold_cyan')} Settings",
             f"{paint('[2/f]', 'bold_cyan')} Load from file           {paint('[5/h]', 'bold_cyan')} Solver help / search",
             f"{paint('[3/r]', 'bold_cyan')} RSA mode (n, e, c)       {paint('[6/q]', 'bold_cyan')} Quit",
-            f"{paint('[7/m]', 'bold_cyan')} Smart search (node budget)",
+            f"{paint('[7/m]', 'bold_cyan')} Smart search (budget)    {paint('[d]', 'bold_cyan')} Sample  {paint('[l]', 'bold_cyan')} History",
         ]))
+        if first_menu:
+            print(paint("  Tip: You can also paste ciphertext or a file path directly below.", "dim"))
+            first_menu = False
         try:
-            choice = input(paint("Select 1–7 (or letter): ", "cyan")).strip().lower()
+            raw_choice = input(paint("Select 1–7 (or letter): ", "cyan")).strip()
         except EOFError:
             return 0
         except KeyboardInterrupt:
@@ -948,18 +1048,42 @@ def interactive(force_tui=None):
             if quit_now in ("y", "yes"):
                 return 0
             continue
+        choice = raw_choice.lower()
         try:
             params = ""
             if choice in ("1", "p"):
                 data = _paste()
+                if not data.strip():
+                    print(paint("No input entered.", "yellow"))
+                    continue
                 settings["node_budget"] = None
-                try:
-                    key_in = input("Optional cipher key (blank = auto-crack): ").strip()
-                    if key_in:
-                        settings["key"] = key_in
-                except EOFError:
-                    pass
-                last.update(notes=[], source="")
+                text_in = data.decode("utf-8", "ignore").strip()
+                cand_path = os.path.expanduser(text_in.strip("'\""))
+                if "\n" not in cand_path and os.path.isfile(cand_path):
+                    import autocrypt.challenge as challenge
+                    try:
+                        data, notes, source = challenge.load([cand_path])
+                        print(paint(f"Detected file path -> loaded {source or cand_path}", "green"))
+                        for n in notes:
+                            print(paint("Challenge: " + n, "yellow"))
+                        last.update(notes=notes, source=source)
+                    except (OSError, ValueError) as exc:
+                        print(paint(f"Cannot load file: {exc}", "red"))
+                        continue
+                else:
+                    rsa_spec = _looks_like_rsa(text_in)
+                    if rsa_spec:
+                        params = rsa_spec
+                        data = rsa_spec.encode("utf-8")
+                        print(paint("Detected RSA parameters -> running RSA attacks.", "green"))
+                    else:
+                        try:
+                            key_in = input("Optional cipher key (blank = auto-crack): ").strip()
+                            if key_in:
+                                settings["key"] = key_in
+                        except EOFError:
+                            pass
+                    last.update(notes=[], source="")
             elif choice in ("2", "f"):
                 settings["node_budget"] = None
                 import shlex
@@ -1005,13 +1129,66 @@ def interactive(force_tui=None):
                 except EOFError:
                     pass
                 last.update(notes=[], source="")
-            else:
-                print(paint("Choose 1–7.", "yellow"))
+            elif choice in ("d", "demo"):
+                settings["node_budget"] = None
+                data = _DEMO_SAMPLE
+                print(paint("Running built-in sample (Base64 -> Hex -> Flag)...", "dim"))
+                last.update(notes=[], source="demo")
+            elif choice in ("l", "history"):
+                _print_history(history)
                 continue
+            else:
+                # Smart fallback: if the user pasted a file path or ciphertext right
+                # at the main menu prompt, solve it immediately!
+                cand_path = os.path.expanduser(raw_choice.strip("'\""))
+                if cand_path and os.path.isfile(cand_path):
+                    import autocrypt.challenge as challenge
+                    try:
+                        data, notes, source = challenge.load([cand_path])
+                        print(paint(f"Loaded file: {source or cand_path}", "green"))
+                        last.update(notes=notes, source=source)
+                    except (OSError, ValueError) as exc:
+                        print(paint(f"Cannot load file: {exc}", "red"))
+                        continue
+                elif len(raw_choice) >= 6:
+                    rsa_spec = _looks_like_rsa(raw_choice)
+                    if rsa_spec:
+                        params = rsa_spec
+                        data = rsa_spec.encode("utf-8")
+                        print(paint("Detected RSA parameters -> running RSA attacks.", "green"))
+                    else:
+                        data = raw_choice.encode("utf-8")
+                    settings["node_budget"] = None
+                    last.update(notes=[], source="")
+                else:
+                    print(paint("Choose 1–7 (or d for sample, l for history).", "yellow"))
+                    continue
             while True:
                 try:
+                    _t0 = time.monotonic()
                     results = _show(data, settings, params)
+                    _dt = time.monotonic() - _t0
                     last.update(data=data, results=results)
+                    if results:
+                        top = results[0]
+                        pv = str(top.get("plaintext", "")).replace("\n", " ").strip()[:48]
+                        history.append({
+                            "time": time.strftime("%H:%M"),
+                            "status": getattr(results, "status", "FOUND"),
+                            "is_flag": bool(top.get("is_flag")),
+                            "chain": top.get("chain", ""),
+                            "preview": pv,
+                            "elapsed": _dt,
+                        })
+                    else:
+                        history.append({
+                            "time": time.strftime("%H:%M"),
+                            "status": getattr(results, "status", "NOT_FOUND"),
+                            "is_flag": False,
+                            "chain": "",
+                            "preview": f"(no match — {getattr(results, 'status', 'NOT_FOUND')})",
+                            "elapsed": _dt,
+                        })
                 except KeyboardInterrupt:
                     print(paint("\nSolve cancelled; returning to the menu.", "yellow"))
                     break

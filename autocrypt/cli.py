@@ -316,9 +316,9 @@ def build_parser():
                    help="rerun every logged failure and report which now decode")
     _ui_grp = p.add_mutually_exclusive_group()
     _ui_grp.add_argument("--tui", action="store_true",
-                         help="launch the full-screen interactive terminal UI")
+                         help="launch the optional full-screen terminal UI")
     _ui_grp.add_argument("--classic", action="store_true",
-                         help="launch the classic line-prompt interactive menu")
+                         help="launch the classic interactive menu (default)")
     p.add_argument("--no-color", action="store_true", help="disable terminal colors")
     p.add_argument("--update", "-update", action="store_true",
                    help="self-update: pull latest code from the git repo this install was made from and reinstall into the active virtualenv")
